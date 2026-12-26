@@ -78,7 +78,8 @@ type result struct {
 		Started  bool    `json:"started"`
 		EndS     float64 `json:"end_s"`
 	} `json:"command"`
-	Causes  []cause `json:"causes"`
+	Hints   []string `json:"hints"`
+	Causes  []cause  `json:"causes"`
 	Windows []struct {
 		StartS int `json:"start_s"`
 		EndS   int `json:"end_s"`

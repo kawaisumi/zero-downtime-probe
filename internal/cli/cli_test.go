@@ -76,3 +76,40 @@ func TestReadmeCoversEveryFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageErrorsSayWhatToWrite(t *testing.T) {
+	u := "http://127.0.0.1:1"
+	for _, c := range []struct {
+		want string
+		args []string
+	}{
+		{"such as 5s, 300ms or 2m", []string{"run", "--url", u, "--duration", "5"}},
+		{"such as 5s, 300ms or 2m", []string{"run", "--url", u, "--max-p99", "300"}},
+		{"want a whole number", []string{"run", "--url", u, "--connections", "2.5"}},
+		{"want a number", []string{"run", "--url", u, "--rps", "fast"}},
+		{"write --url URL", []string{"run", u}},
+		{"write --url URL", []string{"run", "HTTPS://example.com"}},
+		{"the word run is missing", []string{"--url", u}},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := Main(c.args, &stdout, &stderr); code != ExitUsage || !strings.Contains(stderr.String(), c.want) {
+			t.Errorf("%q: exit code %d and %q, want %q", c.args, code, stderr.String(), c.want)
+		}
+	}
+}
+
+func TestMentionsKubernetes(t *testing.T) {
+	for _, c := range []struct {
+		command []string
+		want    bool
+	}{
+		{[]string{"sh", "-c", "kubectl apply -f k8s/"}, true},
+		{[]string{"/usr/bin/helm", "upgrade", "web"}, true},
+		{[]string{"./deploy.sh"}, false},
+		{nil, false},
+	} {
+		if got := mentionsKubernetes(c.command); got != c.want {
+			t.Errorf("mentionsKubernetes(%q) = %v", c.command, got)
+		}
+	}
+}

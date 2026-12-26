@@ -1,5 +1,6 @@
 // Command server is the demo service for the rolling update test. By default it
-// dies on SIGTERM like many real services. With GRACEFUL=1 it drains first.
+// dies on SIGTERM like many real services. With GRACEFUL=1 it drains first. With
+// STUBBORN=1 it ignores SIGTERM, and serves on until it is killed.
 package main
 
 import (
@@ -23,6 +24,9 @@ func main() {
 		}
 		io.WriteString(w, "ok")
 	})}
+	if os.Getenv("STUBBORN") == "1" {
+		signal.Ignore(syscall.SIGTERM)
+	}
 	if os.Getenv("GRACEFUL") != "1" {
 		log.Fatal(srv.ListenAndServe())
 	}

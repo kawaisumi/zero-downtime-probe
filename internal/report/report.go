@@ -38,6 +38,9 @@ type Data struct {
 	ExitCode int
 	// LatencyLimited is set when any latency limit applies.
 	LatencyLimited bool
+	Cooldown       time.Duration
+	// Kubernetes is set when the command mentions a Kubernetes tool.
+	Kubernetes bool
 }
 
 // target drops the parts of a URL that may hold secrets.
@@ -74,38 +77,104 @@ func (d Data) headline() string {
 	return fmt.Sprintf("FAIL: %d of %d requests failed", s.Errors, s.Requests)
 }
 
-// hints gives the usual reason for each kind of failure that occurred.
+// quickCommand is less than a real deploy usually takes.
+const quickCommand = 2 * time.Second
+
+// gracePeriod is the default time that Kubernetes gives an old pod to exit.
+const gracePeriod = 30 * time.Second
+
+// hints explains the failures, or warns about what a pass may have missed.
 func (d Data) hints() []string {
+	s, cmd := d.Outcome.Summary, d.Outcome.Command
 	var out []string
 	add := func(s string) {
 		if !slices.Contains(out, s) {
 			out = append(out, s)
 		}
 	}
-	for _, c := range d.Outcome.Summary.Causes {
+	// Without a deploy, or when nothing ever worked, a deploy is not the reason.
+	neverWorked := s.Requests > 0 && s.Errors == s.Requests && slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class != probe.Dropped })
+	if neverWorked {
+		add(neverWorkedHint(s.Causes))
+	}
+	if d.Verdict == WarmupFailed {
+		if !neverWorked {
+			add("The service was unstable before the deploy, so look for the reason there.")
+		}
+		add("The command was not run. " + runner.DeployAnyway + ". Failures from before the repair then still count, so expect a FAIL.")
+	}
+	for _, c := range s.Causes {
+		if c.Class != probe.Dropped && (neverWorked || d.Verdict == WarmupFailed) {
+			continue
+		}
 		switch c.Class {
 		case probe.ConnReset:
-			add("CONN_RESET_OR_EOF: the server closed connections that still had requests on them. Finish open requests on SIGTERM, and add a preStop sleep so that traffic moves away first.")
+			add("CONN_RESET_OR_EOF: the server closed connections that still had requests on them, as a process does when it exits at once. Finish open requests on SIGTERM. On Kubernetes, also add a preStop sleep, so that traffic moves away first.")
 		case probe.TCPDialErr:
-			add("TCP_DIAL_ERR: traffic reached an address where nothing was listening. Check the readiness probe, and add a preStop sleep so that endpoints update before the process exits.")
+			add("TCP_DIAL_ERR: nothing was listening. Usually the old process stopped before the new one accepted connections. Start the new one first, and stop the old one once traffic has moved. On Kubernetes, check the readiness probe, and add a preStop sleep so that endpoints update before the process exits.")
 		case probe.HTTP5xx:
 			if c.Detail == "HTTP 502" || c.Detail == "HTTP 503" || c.Detail == "HTTP 504" {
 				add(strings.TrimPrefix(c.Detail, "HTTP ") + ": a load balancer or ingress usually sends this when it has no healthy backend, or when a backend dropped its connection.")
 			}
 		case probe.Timeout:
 			if c.Detail == "while connecting" {
-				add("TIMEOUT while connecting: traffic went to an address that no longer exists, such as a deleted pod. Add a preStop sleep so that endpoints update before the pod goes away.")
+				add("TIMEOUT while connecting: traffic went to an address that no longer answers, such as a removed server or pod. Move traffic away before removing it. On Kubernetes, add a preStop sleep so that endpoints update before the pod goes away.")
 				continue
 			}
-			add("TIMEOUT: requests hung. New pods may be marked ready before they can serve, or old ones may have gone without closing their connections.")
+			add("TIMEOUT: requests hung. The new version may get traffic before it can serve, or the old one may have gone without closing its connections.")
 		case probe.Dropped:
 			add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps, raise its limits (ulimit -n), or use a larger runner.")
 		}
 	}
-	if s := d.Outcome.Summary; !d.LatencyLimited && s.Latency.Max >= slowNote {
+	timedOut := slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class == probe.Timeout })
+	if !d.LatencyLimited && !timedOut && s.Latency.Max >= slowNote {
 		add(fmt.Sprintf("The slowest request took %s, and no latency limit is set. Add --max-second-p99 to fail on short stalls.", gate.Millis(s.Latency.Max)))
 	}
+	if cmd != nil && cmd.Started && !cmd.Failed() {
+		took := cmd.EndAt - cmd.StartAt
+		switch {
+		case d.Verdict == Fail && neverWorked:
+		case d.Verdict == Fail && downAtEnd(s.Seconds):
+			add("The service was still failing when probing ended, although the command succeeded. This is more than a short interruption: check the new version, and consider rolling back.")
+		case d.Verdict == Fail:
+			add("The command itself succeeded, so the new version is probably live. Do not deploy again because of this result: that repairs nothing, and can drop requests again.")
+		case d.Verdict == Pass && took < quickCommand:
+			add(fmt.Sprintf("The command took only %.1fs. Make sure that it really deployed something, and that it waits until the deploy is done, as kubectl rollout status does. Otherwise this pass proves nothing.", took.Seconds()))
+		case d.Verdict == Pass && d.Kubernetes && d.Cooldown <= gracePeriod:
+			add(fmt.Sprintf("Probing stopped %gs after the command, but old pods may live for another 30s and drop connections when they are killed. Use --cooldown 35s, or more if terminationGracePeriodSeconds is above 30.", d.Cooldown.Seconds()))
+		}
+	}
 	return out
+}
+
+// downAtEnd reports whether every request in the last second failed.
+func downAtEnd(seconds []metrics.Second) bool {
+	for _, sec := range slices.Backward(seconds) {
+		if sec.Requests > 0 {
+			return sec.Errors == sec.Requests
+		}
+	}
+	return false
+}
+
+// neverWorkedHint is for a run without a single success. That is rarely downtime,
+// and more often a wrong URL.
+func neverWorkedHint(causes []metrics.Cause) string {
+	first := causes[0]
+	for _, c := range causes {
+		if c.Class != probe.AssertionFail || c.Detail != first.Detail {
+			return "No request ever succeeded. Check --url, and that the service is running and can be reached from this machine."
+		}
+	}
+	code := strings.TrimPrefix(first.Detail, "HTTP ")
+	fix := "check the path in --url and --method"
+	switch {
+	case code == "401" || code == "403":
+		fix = "add credentials with --header"
+	case strings.HasPrefix(code, "3"):
+		fix = "redirects are not followed, so give the final address to --url"
+	}
+	return fmt.Sprintf("Every request got HTTP %s, which looks like a wrong setting and not like downtime: %s. If HTTP %s is the right answer, add --expect-status %s.", code, fix, code, code)
 }
 
 // slowNote is a delay that users notice. A stall shorter than --timeout is not a
@@ -115,7 +184,7 @@ const slowNote = 500 * time.Millisecond
 // hintTitle fits hints that explain failures, or those that only warn.
 func (d Data) hintTitle() string {
 	if d.Outcome.Summary.Errors > 0 {
-		return "Likely causes"
+		return "Likely causes and next steps"
 	}
 	return "Worth a look"
 }
@@ -124,7 +193,11 @@ func retryNote(s metrics.Summary) string {
 	if s.Hidden == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d of these were hidden: Go's HTTP client retried them on another connection, and the retry worked. Clients that do not retry, and most POST requests, would have failed.", s.Hidden)
+	which := "1 of these was"
+	if s.Hidden > 1 {
+		which = fmt.Sprintf("%d of these were", s.Hidden)
+	}
+	return which + " hidden: Go's HTTP client retried on another connection, and the retry worked. Clients that do not retry, and most POST requests, would have failed."
 }
 
 // span formats a window. Both ends are inclusive in, exclusive out: errors only
@@ -166,7 +239,11 @@ func (d Data) phases() string {
 	if c == nil || !c.Started {
 		return ""
 	}
-	return fmt.Sprintf("%s ran from %.1fs to %.1fs", c.Name, c.StartAt.Seconds(), c.EndAt.Seconds())
+	s := fmt.Sprintf("%s ran from %.1fs to %.1fs", c.Name, c.StartAt.Seconds(), c.EndAt.Seconds())
+	if !c.Failed() && d.Outcome.Interrupted == nil {
+		s += fmt.Sprintf(", and probing went on for %gs", d.Cooldown.Seconds())
+	}
+	return s
 }
 
 // Terminal writes the summary for people at a terminal or reading a CI log.

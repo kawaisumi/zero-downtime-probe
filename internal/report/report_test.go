@@ -1,8 +1,11 @@
 package report
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +47,67 @@ func TestMarkdownIsEscaped(t *testing.T) {
 	} {
 		if got := md(in); got != want {
 			t.Errorf("md(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRetryNoteGrammar(t *testing.T) {
+	for n, want := range map[int]string{0: "", 1: "1 of these was hidden", 2: "2 of these were hidden"} {
+		if got := retryNote(metrics.Summary{Hidden: n}); !strings.HasPrefix(got, want) || (n == 0) != (got == "") {
+			t.Errorf("retryNote for %d: %q", n, got)
+		}
+	}
+}
+
+// A machine that cannot send is not a wrong URL.
+func TestDroppedRequestsAreNotAWrongSetting(t *testing.T) {
+	var rec metrics.Recorder
+	rec.Add(probe.Result{Class: probe.Dropped, Detail: "this machine was paused or overloaded"})
+	hints := Data{Outcome: runner.Outcome{Summary: rec.Summarize()}, Verdict: Fail}.hints()
+	if len(hints) != 1 || !strings.HasPrefix(hints[0], "DROPPED") {
+		t.Errorf("got %q", hints)
+	}
+}
+
+// Programs and AI agents read the JSON, so the README must explain all of it.
+func TestReadmeCoversTheJSON(t *testing.T) {
+	readme, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(readme), "\n## JSON report\n")
+	if !found {
+		t.Fatal("README.md has no section on the JSON report")
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	for _, v := range []Verdict{Pass, Fail, CommandFailed, WarmupFailed, Interrupted} {
+		if !strings.Contains(section, "`"+string(v)+"`") {
+			t.Errorf("the verdict %s is missing", v)
+		}
+	}
+	var b strings.Builder
+	if err := JSON(&b, Data{}); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(b.String()), &fields); err != nil {
+		t.Fatal(err)
+	}
+	// The sample must have exactly the real fields.
+	_, sample, _ := strings.Cut(section, "```json\n")
+	sample, _, _ = strings.Cut(sample, "```")
+	var shown map[string]any
+	if err := json.Unmarshal([]byte(sample), &shown); err != nil {
+		t.Fatalf("the sample is not valid JSON: %v", err)
+	}
+	for name := range fields {
+		if _, ok := shown[name]; !ok {
+			t.Errorf("the sample lacks %s", name)
+		}
+	}
+	for name := range shown {
+		if _, ok := fields[name]; !ok {
+			t.Errorf("the sample has %s, which does not exist", name)
 		}
 	}
 }

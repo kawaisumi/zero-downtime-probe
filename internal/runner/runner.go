@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -70,11 +71,21 @@ func Run(opts Options) Outcome {
 	var rec metrics.Recorder
 	var warm atomic.Int64 // finished requests that were due during the warmup
 	out := Outcome{Start: time.Now()}
+	if len(opts.Command) == 0 {
+		opts.Probe.Length = opts.Duration
+		opts.Logf("probing for %s at %g requests/s", opts.Duration, opts.Probe.RPS)
+	} else if opts.Warmup > 0 {
+		opts.Logf("checking the service for %s at %g requests/s before the command", opts.Warmup, opts.Probe.RPS)
+	}
+	firstFailure, announced := announce(opts.Logf)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		probe.Run(stopCtx, abortCtx, opts.Probe, out.Start, func(res probe.Result) {
 			rec.Add(res)
+			if res.Class != probe.OK {
+				firstFailure(res)
+			}
 			if res.Offset < opts.Warmup {
 				warm.Add(1)
 			}
@@ -119,8 +130,37 @@ func Run(opts Options) Outcome {
 	}
 	<-done
 	out.Elapsed = time.Since(out.Start)
+	announced()
 	out.Summary = rec.Summarize()
 	return out
+}
+
+// announce returns a function that prints the first failure it is given, and one
+// that waits for that. Whoever watches a long deploy should not learn at the end
+// that it broke in the first second.
+//
+// Printing has its own goroutine and wait gives up after a while, because the
+// reader of our output may be stuck. That must hold up neither the requests nor
+// the signals for the command.
+func announce(logf func(string, ...any)) (failed func(probe.Result), wait func()) {
+	var once sync.Once
+	printed := make(chan struct{})
+	failed = func(res probe.Result) {
+		once.Do(func() {
+			go func() {
+				defer close(printed)
+				logf("first failure, in second %d: %s (%s). The report will list all of them", int(res.Offset/time.Second), res.Class, res.Detail)
+			}()
+		})
+	}
+	wait = func() {
+		once.Do(func() { close(printed) })
+		select {
+		case <-printed:
+		case <-time.After(time.Second):
+		}
+	}
+	return failed, wait
 }
 
 // waitForWarmup waits for the requests that were due during the warmup, so that
@@ -138,6 +178,9 @@ func waitForWarmup(warm *atomic.Int64, opts Options, wait func(time.Duration) bo
 	return true
 }
 
+// DeployAnyway is the way out when the deploy is meant to repair the service.
+const DeployAnyway = "To deploy anyway, for example to repair the service, add --warmup 0"
+
 // warmupOK checks that the service is healthy before the deploy. Without it, a
 // wrong URL would look like downtime caused by the deploy.
 func warmupOK(rec *metrics.Recorder, opts Options) bool {
@@ -146,13 +189,13 @@ func warmupOK(rec *metrics.Recorder, opts Options) bool {
 	}
 	s := rec.Summarize()
 	if s.Requests == 0 {
-		opts.Logf("no request finished during the %s warmup, so the command was not run", opts.Warmup)
+		opts.Logf("no request finished during the %s warmup, so the command was not run. %s", opts.Warmup, DeployAnyway)
 		return false
 	}
 	if s.ErrorRate() > opts.MaxErrorRate {
 		top := s.Causes[0]
-		opts.Logf("the service is already failing before the deploy (%d of %d requests, mostly %s: %s), so the command was not run",
-			s.Errors, s.Requests, top.Class, top.Detail)
+		opts.Logf("the service is already failing before the deploy (%d of %d requests, mostly %s: %s), so the command was not run. %s",
+			s.Errors, s.Requests, top.Class, top.Detail, DeployAnyway)
 		return false
 	}
 	opts.Logf("warmup is healthy (%d requests, P99 %s), starting the command", s.Requests, gate.Millis(s.Latency.P99))

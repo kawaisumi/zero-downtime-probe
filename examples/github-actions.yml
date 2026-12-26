@@ -16,5 +16,7 @@ jobs:
           command: |
             kubectl apply -f k8s/
             kubectl rollout status deploy/web --timeout=5m
+          # Longer than terminationGracePeriodSeconds, see README.md.
           flags: |
+            --cooldown=35s
             --max-p99=300ms

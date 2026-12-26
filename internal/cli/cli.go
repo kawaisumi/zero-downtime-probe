@@ -46,16 +46,18 @@ Usage:
   zdprobe version
 
 Examples:
-  zdprobe run --url https://api.example.com/health -- \
+  zdprobe run --url https://api.example.com/health -- ./deploy.sh
+  zdprobe run --url https://api.example.com/health --cooldown 35s -- \
     sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web --timeout=5m'
   zdprobe run --url https://api.example.com/health --duration 90s --max-p99 300ms
 
 Exit codes:
   0  every limit was met
-  1  a limit was exceeded
+  1  a limit was exceeded; COMMAND succeeded, so do not deploy again
   2  wrong flags, or a report could not be written
-  3  COMMAND failed
-  4  the service was failing before COMMAND, which was therefore not run
+  3  COMMAND failed, whether or not requests failed too
+  4  the service was failing before COMMAND, which was therefore not run;
+     add --warmup 0 to deploy anyway
   129, 130 or 143  interrupted (SIGHUP, Ctrl-C or SIGTERM); reports hold partial results
 
 Flags:
@@ -83,6 +85,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		printUsage(stdout)
 		return ExitPass
 	default:
+		if strings.HasPrefix(args[0], "-") {
+			fmt.Fprint(stderr, "zdprobe: the word run is missing; write: zdprobe run --url URL. Run \"zdprobe help\" for usage.\n")
+			return ExitUsage
+		}
 		// Not echoed: it may be a URL with a password in it.
 		fmt.Fprint(stderr, "zdprobe: the first argument must be run, version or help. Run \"zdprobe help\" for usage.\n")
 		return ExitUsage
@@ -142,7 +148,8 @@ func run(cfg config, stdout, stderr io.Writer) int {
 	cfg.opts.Logf = func(format string, a ...any) { fmt.Fprintf(stderr, "zdprobe: "+format+"\n", a...) }
 	outcome := runner.Run(cfg.opts)
 
-	d := report.Data{Version: Version(), Config: cfg.opts.Probe, Outcome: outcome, LatencyLimited: cfg.limits.MaxP99 != nil || cfg.limits.MaxSecondP99 != nil}
+	d := report.Data{Version: Version(), Config: cfg.opts.Probe, Outcome: outcome, LatencyLimited: cfg.limits.MaxP99 != nil || cfg.limits.MaxSecondP99 != nil,
+		Cooldown: cfg.opts.Cooldown, Kubernetes: mentionsKubernetes(cfg.opts.Command)}
 	switch cmd := outcome.Command; {
 	case outcome.Interrupted != nil:
 		d.Verdict, d.ExitCode = report.Interrupted, runner.ExitCodeFor(outcome.Interrupted)
@@ -220,8 +227,15 @@ func flagError(fs *flag.FlagSet, err error) error {
 	if i := strings.LastIndex(msg, " for flag -"); i >= 0 {
 		if name, _, _ := strings.Cut(msg[i+len(" for flag -"):], ":"); known(name) {
 			hint := ""
-			if name == "header" {
+			switch fs.Lookup(name).Value.(flag.Getter).Get().(type) {
+			case http.Header:
 				hint = `; want "Name: value"`
+			case time.Duration:
+				hint = "; want a number with a unit, such as 5s, 300ms or 2m"
+			case int:
+				hint = "; want a whole number"
+			case float64:
+				hint = "; want a number"
 			}
 			return fmt.Errorf("invalid value for --%s%s", name, hint)
 		}
@@ -249,6 +263,9 @@ func (h headerFlag) Set(s string) error {
 	http.Header(h).Add(name, value)
 	return nil
 }
+
+// Get implements flag.Getter.
+func (h headerFlag) Get() any { return http.Header(h) }
 
 // isToken checks for an RFC 9110 token, the grammar of methods and header names.
 func isToken(s string) bool {
@@ -331,6 +348,9 @@ func parse(args []string) (config, error) {
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	if fs.NArg() > 0 {
+		if arg := strings.ToLower(fs.Arg(0)); strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://") {
+			return cfg, fmt.Errorf("argument %d is a URL without its flag; write --url URL", len(args)-fs.NArg()+1)
+		}
 		return cfg, fmt.Errorf("argument %d is not a flag; put the deploy command after --, and quotes around values that have spaces", len(args)-fs.NArg()+1)
 	}
 	if hasCommand && len(command) == 0 {
@@ -365,6 +385,10 @@ func parse(args []string) (config, error) {
 			req.SetBasicAuth(u.User.Username(), password)
 		}
 		u.User = nil
+	}
+	// Methods are case-sensitive, and servers reject "post".
+	if upper := strings.ToUpper(raw.method); slices.Contains(standardMethods, upper) {
+		raw.method = upper
 	}
 	if !isToken(raw.method) {
 		return cfg, errors.New("--method is not a valid HTTP method")
@@ -430,6 +454,16 @@ func parse(args []string) (config, error) {
 		MaxErrorRate: cfg.limits.MaxErrorRate, KillAfter: 10 * time.Second,
 	}
 	return cfg, nil
+}
+
+var standardMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}
+
+// mentionsKubernetes guesses whether the command deploys to Kubernetes. Only a
+// hint depends on it.
+func mentionsKubernetes(command []string) bool {
+	return slices.ContainsFunc(command, func(arg string) bool {
+		return strings.Contains(arg, "kubectl") || strings.Contains(arg, "helm")
+	})
 }
 
 // parsePercent insists on a % sign: a bare 1 could mean 1% or 100%.

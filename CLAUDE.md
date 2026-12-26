@@ -66,6 +66,14 @@ them on every push and pull request.
   any output. `TestSecretsStayOutOfReports` guards this.
 - Tests that send signals must not be parallel, since a signal reaches every run
   in the test process.
+- A pass is a promise. When a run cannot have seen everything, the report must say
+  so, and a hint that is always there is not read. Add each new case to
+  `test/chaos/guidance_test.go`, with one where the hint must stay away.
+- Do not blame a deploy that did not run, or Kubernetes when it may not be there.
+- Print from the request goroutines only through `announce` in `runner.go`. A stuck
+  reader must not hold up requests or signals. `TestStuckOutputDoesNotHoldUpTheRun`.
+- A cluster test must not hang on luck. Work out how many requests are in progress
+  when a pod gets killed, and raise the rate until it cannot be zero.
 - In a cluster, a new Service port refuses connections for a moment after the
   rollout is ready. Wait before the first probe.
 

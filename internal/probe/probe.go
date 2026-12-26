@@ -24,6 +24,8 @@ type Config struct {
 	Connections int // long-lived connections to rotate through
 	Insecure    bool
 	Expect      StatusSet
+	// Length, when set, ends the schedule: nothing is due at or after it.
+	Length time.Duration
 }
 
 // StatusSet is the set of status codes that count as success.
@@ -109,6 +111,9 @@ func schedule(stop, abort context.Context, cfg Config, start time.Time, record f
 	for n := 0; ; n++ {
 		// Times come from the start, not from the last tick, so delays do not add up.
 		offset := cfg.offset(n)
+		if cfg.Length > 0 && offset >= cfg.Length {
+			return
+		}
 		due := start.Add(offset)
 		if end.IsZero() {
 			timer.Reset(time.Until(due))

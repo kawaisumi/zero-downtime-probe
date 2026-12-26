@@ -153,7 +153,7 @@ func TestServerTextNeverReachesReports(t *testing.T) {
 			fmt.Fprintf(c, reply, r.Header.Get("Authorization")+r.URL.RawQuery)
 		})
 		r := zdprobe(t, "--url", url+"/?t=HUNTER3", "--header", "Authorization: Bearer HUNTER2", "--rps", "20", "--duration", "300ms")
-		all := r.terminal + r.stderr + r.markdown + fmt.Sprint(r.Causes)
+		all := r.terminal + r.stderr + r.markdown + fmt.Sprint(r.Causes, r.Hints)
 		for _, bad := range []string{"HUNTER", "evil.example", "someone"} {
 			if strings.Contains(all, bad) {
 				t.Errorf("%q reached a report after the reply %q:\n%s", bad, reply, r.terminal)
@@ -185,6 +185,9 @@ func TestUsageErrorsDoNotEchoValues(t *testing.T) {
 	for _, args := range [][]string{
 		{u},
 		{"run", u},
+		{"--url", u},
+		{"run", "--url", u, "--duration", "HUNTER2"},
+		{"run", "--url", u, "--connections", "HUNTER2"},
 		{"run", "--url", u, "HUNTER2"},
 		{"run", "--url", "HUNTER2"},
 		{"run", "--url", "https://u:HUNTER2@h\x01/"},

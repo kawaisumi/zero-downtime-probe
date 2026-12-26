@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- A pass now says what it may have missed: a command that returned at once, or a
+  cooldown shorter than the Kubernetes grace period.
+- A failure says what to do next, also outside Kubernetes: whether the service was
+  still down at the end, that deploying again does not help, or that the URL,
+  credentials or path look wrong.
+- When the service is down before the deploy, the message mentions `--warmup 0`.
+- One line on stderr when probing starts, and one at the first failure.
+- Errors about flags show the right form. `--method post` works.
+- `--duration 30s` no longer sends one request in second 31.
+- README: Kubernetes cooldown, use without Kubernetes, the JSON report, and a
+  comparison with other tools.
+
 ## v0.1.0
 
 First release.

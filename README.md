@@ -6,7 +6,7 @@ runs. It fails the CI job if a request is dropped, refused, slow or answered wit
 an error, and tells you which second it happened.
 
 ```
-$ zdprobe run --url https://api.example.com/health -- \
+$ zdprobe run --url https://api.example.com/health --cooldown 35s -- \
     sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web'
 
 FAIL: 34 of 1415 requests failed
@@ -17,7 +17,7 @@ When it failed
      6 × TCP_DIAL_ERR (connection refused, fresh)
      2 × CONN_RESET_OR_EOF (reused connection dropped, then retried by net/http, keepalive)
      1 × TCP_DIAL_ERR (connection refused, keepalive)
-  2 of these were hidden: Go's HTTP client retried them on another connection,
+  2 of these were hidden: Go's HTTP client retried on another connection,
   and the retry worked.
 ```
 
@@ -42,13 +42,43 @@ command, and keeps probing for a while after it succeeds. The command can read s
 and ask for input on the terminal.
 
 ```
-zdprobe run --url https://api.example.com/health --max-p99 300ms -- ./deploy.sh
+zdprobe run --url https://example.com/health --max-p99 300ms -- ./deploy.sh
 ```
+
+This works for anything that you can start from a command line, such as
+`-- docker compose up -d --wait` or `-- ssh web1 sudo systemctl restart app`. The
+command must not return before the deploy is done. `zdprobe` cannot know what was
+deployed: a command that changes nothing also passes.
+
+**On Kubernetes**, wait for the rollout, and raise `--cooldown` above
+`terminationGracePeriodSeconds`, which is 30 by default:
+
+```
+zdprobe run --url https://api.example.com/health --cooldown 35s -- \
+  sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web --timeout=5m'
+```
+
+`kubectl rollout status` reports success as soon as the new pods are ready. An old
+pod that ignores SIGTERM lives on until the grace period is over, and only then
+drops its connections. With a shorter cooldown, `zdprobe` has stopped looking by
+then. [CI shows this](test/k8s/stubborn.yaml) on every change.
 
 **Or probe for a fixed time**, for example during a DNS or load balancer switch.
 
 ```
 zdprobe run --url https://api.example.com/health --duration 90s
+```
+
+**To repair a service that is down**, or to deploy it for the first time, add
+`--warmup 0`. Otherwise `zdprobe` finds the service failing and does not run the
+command. Failures from before the repair still count, so expect exit code 1.
+
+**To watch two URLs**, put one run inside the other. The inner one reports a failure
+as exit code 1, which the outer one passes on as 3.
+
+```
+zdprobe run --url https://example.com/ -- \
+  zdprobe run --url https://example.com/api/health -- ./deploy.sh
 ```
 
 **In GitHub Actions**, the report appears on the job's summary page:
@@ -61,6 +91,7 @@ zdprobe run --url https://api.example.com/health --duration 90s
       kubectl apply -f k8s/
       kubectl rollout status deploy/web --timeout=5m
     flags: |
+      --cooldown=35s
       --max-p99=300ms
 ```
 
@@ -70,7 +101,18 @@ There are full examples for [GitHub Actions](examples/github-actions.yml) and
 ## Why not a load testing tool?
 
 Tools such as k6, vegeta and hey measure how much traffic a service can take. A
-deploy check asks something else: did anyone notice?
+deploy check asks something else: did anyone notice? Four tools watched the same two
+rolling updates of three pods, on a one-node Kubernetes cluster:
+
+| Tool | Failed in update 1 | Failed in update 2 | Verdict |
+|---|---|---|---|
+| `zdprobe`, defaults | 12 of 380 | 12 of 380 | Fail |
+| k6, 20 requests/s | 8 of 440 | 8 of 441 | Fail |
+| `curl` in a loop, one at a time | 2 of 236 | 2 of 238 | Fail |
+| vegeta, 20 requests/s | 0 of 440 | 0 of 440 | 100% success |
+
+vegeta reuses its connections by default and so never met the broken ones. k6 and
+even `curl` do notice this kind of outage. What `zdprobe` adds:
 
 - **It finds failures that Go hides.** When a reused connection breaks, Go's
   `net/http` quietly resends GET requests on another one and returns a normal
@@ -88,7 +130,7 @@ deploy check asks something else: did anyone notice?
 | Flag | Default | Meaning |
 |---|---|---|
 | `--url` | required | URL to probe |
-| `--method` | GET | HTTP method |
+| `--method` | GET | HTTP method, in upper or lower case |
 | `--header` | | Request header, such as `"Authorization: Bearer x"`. Repeat for more |
 | `--expect-status` | 2xx | Status codes that count as success, such as `2xx,304`. Redirects are not followed |
 | `--rps` | 20 | Requests per second in total, from 0.01 to 1000 |
@@ -98,7 +140,7 @@ deploy check asks something else: did anyone notice?
 | `--insecure` | off | Do not verify TLS certificates |
 | `--duration` | 30s | How long to probe when there is no command |
 | `--warmup` | 5s | How long to probe before the command. 0 skips the health check |
-| `--cooldown` | 10s | How long to keep probing after the command succeeds |
+| `--cooldown` | 10s | How long to keep probing after the command succeeds. On Kubernetes, use more than `terminationGracePeriodSeconds`, such as `35s` |
 | `--max-error-rate` | 0 | Highest share of failed requests, such as `0.1%` |
 | `--max-p99` | none | Highest P99 latency over the whole run |
 | `--max-second-errors` | none | Highest number of failed requests in any one second |
@@ -111,11 +153,61 @@ deploy check asks something else: did anyone notice?
 | Code | Meaning |
 |---|---|
 | 0 | Every limit was met |
-| 1 | A limit was exceeded |
+| 1 | A limit was exceeded. If there was a deploy command, it succeeded and the new version is live. Do not deploy again because of this code: it repairs nothing, and can drop requests again |
 | 2 | Wrong flags, or a report could not be written |
-| 3 | The deploy command failed. Its own exit code is in the report |
-| 4 | The service was failing before the deploy, so the command was not run |
+| 3 | The deploy command failed, whether or not requests failed too. Its own exit code is in the report |
+| 4 | The service was failing before the deploy, so the command was not run. `--warmup 0` runs it anyway |
 | 129, 130, 143 | Interrupted by SIGHUP, Ctrl-C or SIGTERM. Reports hold the partial results |
+
+`zdprobe` never rolls anything back.
+
+## JSON report
+
+`--report-json FILE` writes a report for programs and AI agents. With `-` it goes to
+stdout, and everything else goes to stderr. This is a shortened real one:
+
+```json
+{
+  "schema_version": 1,
+  "tool": "zdprobe",
+  "version": "0.1.0",
+  "verdict": "fail",
+  "exit_code": 1,
+  "summary": "FAIL: 14 of 1402 requests failed",
+  "target": {"method": "GET", "url": "http://192.0.2.2:30081/", "rps": 100,
+             "connection_mode": "mixed", "connections": 5, "timeout_ms": 2000},
+  "started_at": "2026-12-26T22:28:15.224Z",
+  "duration_s": 14.03,
+  "command": {"name": "sh", "started": true, "start_s": 3.02, "end_s": 6.01, "exit_code": 0},
+  "requests": 1402,
+  "errors": 14,
+  "error_rate": 0.00998,
+  "hidden_retries": 1,
+  "latency_ms": {"p50": 21.3, "p95": 22.1, "p99": 22.5, "max": 2001.1},
+  "limits": [{"name": "error rate", "limit": "≤ 0%", "actual": "1%", "pass": false}],
+  "causes": [{"class": "TIMEOUT", "detail": "while connecting", "connection_mode": "fresh", "count": 6}],
+  "error_windows": [{"start_s": 4, "end_s": 7, "from": "2026-12-26T22:28:19.224Z",
+                     "to": "2026-12-26T22:28:22.224Z", "errors": 14,
+                     "causes": [{"class": "TIMEOUT", "detail": "while connecting", "connection_mode": "fresh", "count": 6}]}],
+  "seconds": [{"s": 0, "requests": 100, "errors": 0, "p99_ms": 22.3}],
+  "hints": ["The command itself succeeded, so the new version is probably live. ..."]
+}
+```
+
+| `verdict` | Exit code | Meaning |
+|---|---|---|
+| `pass` | 0 | Every limit was met. Read `hints` for what the run may have missed |
+| `fail` | 1 | A limit was exceeded |
+| `command_failed` | 3 | The deploy command failed, or could not be started |
+| `warmup_failed` | 4 | The service was failing already, so the command was not run |
+| `interrupted` | 129, 130, 143 | The run was cut short. Everything else is partial |
+
+- Times ending in `_s` are seconds since `started_at`. `end_s` of a window is exclusive.
+- `command` is null without a deploy command, and `latency_ms` is null when no
+  request was measured. `command.exit_code` is null when the command never ran.
+- `causes` lists the most frequent first, and `class` is one from the table below.
+- `hints` is advice in plain English. Its wording may change, so do not match on it.
+- New fields may appear. `schema_version` goes up when an existing one changes.
 
 ## Failure classes
 
@@ -147,6 +239,7 @@ connection when it ends. With the defaults, that is 20 requests per second and a
 - **A short stall passes unless you set a latency limit.** A request that takes 1.7
   seconds is slow, not failed, while `--timeout` is 2 seconds. Add
   `--max-second-p99` to catch it. The report points out slow requests either way.
+- **What happens after the last request stays unseen.** See `--cooldown` above.
 - **Only the status code is checked.** An error page sent with status 200 passes.
 - **A bad address can hide behind a good one.** If the host name has several IP
   addresses, Go tries the next when one refuses, as browsers do. Probe each address

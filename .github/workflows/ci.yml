@@ -32,7 +32,7 @@ jobs:
       - run: test/k8s/run.sh
         env: {REPORTS: "${{ runner.temp }}"}
       - if: always()
-        run: cat "$RUNNER_TEMP"/{abrupt,graceful}.md >> "$GITHUB_STEP_SUMMARY"
+        run: cat "$RUNNER_TEMP"/{abrupt,graceful,stubborn}.md >> "$GITHUB_STEP_SUMMARY"
 
   action:
     runs-on: ubuntu-latest
