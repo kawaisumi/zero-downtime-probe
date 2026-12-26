@@ -77,8 +77,9 @@ func (d Data) headline() string {
 	return fmt.Sprintf("FAIL: %d of %d requests failed", s.Errors, s.Requests)
 }
 
-// quickCommand is less than a real deploy usually takes.
-const quickCommand = 2 * time.Second
+// quickCommand is less than a real deploy takes. Rolling three small pods on a
+// fast machine took 1.8 seconds, so this cannot be much higher.
+const quickCommand = time.Second
 
 // gracePeriod is the default time that Kubernetes gives an old pod to exit.
 const gracePeriod = 30 * time.Second
@@ -138,9 +139,12 @@ func (d Data) hints() []string {
 			add("The service was still failing when probing ended, although the command succeeded. This is more than a short interruption: check the new version, and consider rolling back.")
 		case d.Verdict == Fail:
 			add("The command itself succeeded, so the new version is probably live. Do not deploy again because of this result: that repairs nothing, and can drop requests again.")
-		case d.Verdict == Pass && took < quickCommand:
+		}
+		// Both may apply: a quick command does not make the old pods go away.
+		if d.Verdict == Pass && took < quickCommand {
 			add(fmt.Sprintf("The command took only %.1fs. Make sure that it really deployed something, and that it waits until the deploy is done, as kubectl rollout status does. Otherwise this pass proves nothing.", took.Seconds()))
-		case d.Verdict == Pass && d.Kubernetes && d.Cooldown <= gracePeriod:
+		}
+		if d.Verdict == Pass && d.Kubernetes && d.Cooldown <= gracePeriod {
 			add(fmt.Sprintf("Probing stopped %gs after the command, but old pods may live for another 30s and drop connections when they are killed. Use --cooldown 35s, or more if terminationGracePeriodSeconds is above 30.", d.Cooldown.Seconds()))
 		}
 	}

@@ -47,7 +47,7 @@ func TestDropsAfterTheCommand(t *testing.T) {
 		app := serve(t, dropsAfter(1500*time.Millisecond, &deployed))
 		done := serve(t, func(http.ResponseWriter, *http.Request) { deployed.Store(time.Now().UnixNano()) })
 		return zdprobe(t, "--url", app, "--rps", "50", "--warmup", "300ms", "--cooldown", cooldown, "--",
-			"sh", "-c", "sleep 2.1; curl -s "+done+" # kubectl")
+			"sh", "-c", "sleep 1.1; curl -s "+done+" # kubectl")
 	}
 	r := run("3s")
 	r.requireExit(t, 1)
@@ -64,7 +64,7 @@ func TestCooldownHintOnlyWhereItHelps(t *testing.T) {
 	t.Parallel()
 	needShell(t)
 	url := serve(t, ok)
-	r := zdprobe(t, "--url", url, "--warmup", "300ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 2.1")
+	r := zdprobe(t, "--url", url, "--warmup", "300ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 1.1")
 	r.requireExit(t, 0)
 	if len(r.Hints) != 0 {
 		t.Errorf("a clean run without Kubernetes got hints: %q", r.Hints)
@@ -78,11 +78,15 @@ func TestCooldownHintOnlyWhereItHelps(t *testing.T) {
 func TestCommandThatReturnsAtOnceIsPointedOut(t *testing.T) {
 	t.Parallel()
 	needShell(t)
-	r := zdprobe(t, "--url", serve(t, ok), "--warmup", "300ms", "--cooldown", "300ms", "--", "sh", "-c", "true # kubectl")
-	r.requireExit(t, 0)
-	r.requireHint(t, "Make sure that it really deployed something", true)
-	if len(r.Hints) != 1 {
-		t.Errorf("want one hint, got %q", r.Hints)
+	for script, want := range map[string]int{"true": 1, "true # kubectl": 2} {
+		r := zdprobe(t, "--url", serve(t, ok), "--warmup", "300ms", "--cooldown", "300ms", "--", "sh", "-c", script)
+		r.requireExit(t, 0)
+		r.requireHint(t, "Make sure that it really deployed something", true)
+		// One hint must not hide the other: a small rollout can be this quick.
+		r.requireHint(t, "Use --cooldown 35s", want == 2)
+		if len(r.Hints) != want {
+			t.Errorf("%s: want %d hints, got %q", script, want, r.Hints)
+		}
 	}
 }
 
