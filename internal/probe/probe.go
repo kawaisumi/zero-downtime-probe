@@ -74,6 +74,13 @@ func (c Config) DueBefore(d time.Duration) int {
 	return n
 }
 
+// MaxInFlight is the most requests that may ever be open at once, so that a
+// service in trouble is not buried under waiting connections.
+const MaxInFlight = 2000
+
+// maxLate is how far a request may fall behind before it is skipped.
+const maxLate = time.Second
+
 // Run sends requests until stop is done, then waits for those in flight.
 // Cancelling abort drops the requests in flight without recording them.
 // record may be called from many goroutines at once.
@@ -83,7 +90,7 @@ func Run(stop, abort context.Context, cfg Config, start time.Time, record func(R
 
 	// Each request ends within Timeout, so RPS x Timeout slots are always enough
 	// unless this machine itself falls behind. The rest is headroom for that.
-	limit := int(math.Ceil(cfg.RPS*cfg.Timeout.Seconds()*1.5)) + 10
+	limit := min(int(math.Ceil(cfg.RPS*cfg.Timeout.Seconds()*1.5))+10, MaxInFlight)
 	slots := make(chan struct{}, limit)
 
 	var wg sync.WaitGroup
@@ -116,6 +123,12 @@ func Run(stop, abort context.Context, cfg Config, start time.Time, record func(R
 			}
 		}
 
+		// After this process was paused, sending everything that is overdue would
+		// hit the service with a burst.
+		if time.Since(due) > maxLate {
+			record(Result{Offset: offset, Mode: mode, Class: Dropped, Detail: "this machine was paused or overloaded"})
+			continue
+		}
 		select {
 		case slots <- struct{}{}:
 		default:

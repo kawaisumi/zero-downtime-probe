@@ -137,10 +137,28 @@ func (d Data) span(w metrics.Window) (offsets, clock string) {
 
 func causeList(causes []metrics.Cause) string {
 	var parts []string
-	for _, c := range causes {
+	shown, more := capped(causes, maxCauses)
+	for _, c := range shown {
 		parts = append(parts, fmt.Sprintf("%d × %s (%s, %s)", c.Count, c.Class, c.Detail, c.Mode))
 	}
+	if more > 0 {
+		parts = append(parts, fmt.Sprintf("and %d other kinds", more))
+	}
 	return strings.Join(parts, "; ")
+}
+
+// Limits for the reports that people read. A long outage, or a server that keeps
+// changing its errors, must not make them endless. JSON has everything.
+const (
+	maxWindows = 20
+	maxCauses  = 5
+)
+
+func capped[T any](list []T, limit int) (shown []T, more int) {
+	if len(list) <= limit {
+		return list, 0
+	}
+	return list[:limit], len(list) - limit
 }
 
 func (d Data) phases() string {
@@ -180,9 +198,13 @@ func Terminal(w io.Writer, d Data) error {
 	}
 	if len(s.Windows) > 0 {
 		b.WriteString("\nWhen it failed\n")
-		for _, win := range s.Windows {
+		shown, more := capped(s.Windows, maxWindows)
+		for _, win := range shown {
 			offsets, clock := d.span(win)
 			fmt.Fprintf(&b, "  %s (%s)  %s\n", offsets, clock, causeList(win.Causes))
+		}
+		if more > 0 {
+			fmt.Fprintf(&b, "  and %d more periods, all listed in the JSON report\n", more)
 		}
 		if n := retryNote(s); n != "" {
 			fmt.Fprintf(&b, "  %s\n", n)
@@ -224,13 +246,21 @@ func Markdown(w io.Writer, d Data) error {
 	}
 	if len(s.Windows) > 0 {
 		b.WriteString("\n**When it failed**\n\n| Seconds | Clock | Failures |\n|---|---|---|\n")
-		for _, win := range s.Windows {
+		windows, moreWindows := capped(s.Windows, maxWindows)
+		for _, win := range windows {
 			offsets, clock := d.span(win)
 			var parts []string
-			for _, c := range win.Causes {
+			causes, more := capped(win.Causes, maxCauses)
+			for _, c := range causes {
 				parts = append(parts, fmt.Sprintf("%d × %s %s, %s", c.Count, code(string(c.Class)), md(c.Detail), c.Mode))
 			}
+			if more > 0 {
+				parts = append(parts, fmt.Sprintf("and %d other kinds", more))
+			}
 			fmt.Fprintf(&b, "| %s | %s | %s |\n", offsets, clock, strings.Join(parts, "<br>"))
+		}
+		if moreWindows > 0 {
+			fmt.Fprintf(&b, "\nAnd %d more periods, all listed in the JSON report.\n", moreWindows)
 		}
 		if n := retryNote(s); n != "" {
 			fmt.Fprintf(&b, "\n%s\n", n)

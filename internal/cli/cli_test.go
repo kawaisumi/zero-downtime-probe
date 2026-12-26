@@ -20,6 +20,7 @@ func TestBadUsageExitsWith2(t *testing.T) {
 		"zero rps":              {"run", "--url", u, "--rps", "0"},
 		"NaN rps":               {"run", "--url", u, "--rps", "NaN"},
 		"too many rps":          {"run", "--url", u, "--rps", "5000"},
+		"too many open":         {"run", "--url", u, "--rps", "1000", "--timeout", "3s"},
 		"bad mode":              {"run", "--url", u, "--connection-mode", "warm"},
 		"bad status":            {"run", "--url", u, "--expect-status", "6xx"},
 		"ambiguous error rate":  {"run", "--url", u, "--max-error-rate", "1"},

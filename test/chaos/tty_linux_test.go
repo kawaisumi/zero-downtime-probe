@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -38,10 +37,7 @@ func openPTY(t *testing.T) (ptmx, tty *os.File) {
 // A deploy command may ask for a password, as sudo does. In its own process
 // group the kernel would suspend it, and the run would hang.
 func TestCommandCanAskOnTheTerminal(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "zdprobe")
-	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/zdprobe").CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
+	bin := buildBinary(t)
 	url := serve(t, ok)
 
 	start := func(script string) (*exec.Cmd, *os.File, *syncBuffer, chan struct{}) {

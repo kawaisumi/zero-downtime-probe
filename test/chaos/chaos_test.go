@@ -4,11 +4,13 @@ package chaos
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,7 +24,38 @@ import (
 	"github.com/kawaisumi/zero-downtime-probe/internal/cli"
 )
 
-func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m, goleak.Cleanup(func(code int) {
+		if binDir != "" {
+			os.RemoveAll(binDir)
+		}
+		os.Exit(code)
+	}))
+}
+
+var binDir string
+
+// binary builds zdprobe once, for tests that need a process of its own.
+var binary = sync.OnceValues(func() (string, error) {
+	var err error
+	if binDir, err = os.MkdirTemp("", "zdprobe-test"); err != nil {
+		return "", err
+	}
+	bin := filepath.Join(binDir, "zdprobe")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/zdprobe").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%w: %s", err, out)
+	}
+	return bin, nil
+})
+
+func buildBinary(t *testing.T) string {
+	t.Helper()
+	bin, err := binary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
 
 type cause struct {
 	Class  string `json:"class"`
@@ -241,8 +274,10 @@ func TestHiddenRetryIsCaught(t *testing.T) {
 
 // An idle timeout on the server is not downtime, because the client notices the
 // closed connection before it sends anything.
+//
+// Not parallel: on a busy machine a request can really be sent just as the
+// server closes, and that is an error.
 func TestIdleCloseIsNotAnError(t *testing.T) {
-	t.Parallel()
 	for _, tls := range []bool{false, true} {
 		s := httptest.NewUnstartedServer(http.HandlerFunc(ok))
 		s.Config.IdleTimeout = 50 * time.Millisecond

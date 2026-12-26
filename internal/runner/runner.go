@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -67,11 +68,17 @@ func Run(opts Options) Outcome {
 	defer abort()
 
 	var rec metrics.Recorder
+	var warm atomic.Int64 // finished requests that were due during the warmup
 	out := Outcome{Start: time.Now()}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		probe.Run(stopCtx, abortCtx, opts.Probe, out.Start, rec.Add)
+		probe.Run(stopCtx, abortCtx, opts.Probe, out.Start, func(res probe.Result) {
+			rec.Add(res)
+			if res.Offset < opts.Warmup {
+				warm.Add(1)
+			}
+		})
 	}()
 
 	// wait returns false when a signal cut it short.
@@ -90,7 +97,7 @@ func Run(opts Options) Outcome {
 		wait(opts.Duration)
 	} else {
 		out.Command = &Command{Name: filepath.Base(opts.Command[0])}
-		if wait(opts.Warmup) && waitForWarmup(&rec, opts, wait) && warmupOK(&rec, opts) {
+		if wait(opts.Warmup) && waitForWarmup(&warm, opts, wait) && warmupOK(&rec, opts) {
 			runCommand(&out, opts)
 			if out.Interrupted == nil && !out.Command.Failed() {
 				opts.Logf("command succeeded, probing for another %s", opts.Cooldown)
@@ -118,12 +125,12 @@ func Run(opts Options) Outcome {
 
 // waitForWarmup waits for the requests that were due during the warmup, so that
 // ones that hang count too. It returns false when interrupted.
-func waitForWarmup(rec *metrics.Recorder, opts Options, wait func(time.Duration) bool) bool {
+func waitForWarmup(warm *atomic.Int64, opts Options, wait func(time.Duration) bool) bool {
 	want := opts.Probe.DueBefore(opts.Warmup)
 	// Every request ends within the timeout, and the extra second is for a slow
 	// machine. warmupOK decides what the results mean.
 	deadline := time.Now().Add(opts.Probe.Timeout + time.Second)
-	for rec.CountBefore(opts.Warmup) < want && time.Now().Before(deadline) {
+	for int(warm.Load()) < want && time.Now().Before(deadline) {
 		if !wait(10 * time.Millisecond) {
 			return false
 		}

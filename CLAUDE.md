@@ -10,7 +10,7 @@ if a file has changed since.
 ```
 gofmt -l .                 # must print nothing
 go vet ./... && GOOS=windows go vet ./...
-go test -race ./...        # about 30 seconds
+go test -race ./...        # about a minute
 ```
 
 If you touched `internal/probe`, `internal/runner` or `test/k8s`, also run
@@ -21,6 +21,20 @@ If you touched `internal/probe`, `internal/runner` or `test/k8s`, also run
 
 Add a rule to the list below and a test that fails without the fix. A rule with
 no test is not enough.
+
+## Attacks and load
+
+Every attack that anyone tries gets a permanent test, also when it fails. CI runs
+them on every push and pull request.
+
+- Hostile servers: add to the `hostile` map in `test/chaos/hostile_unix_test.go`.
+  Each one must end in time, in under 50 MB, and must not block Ctrl-C.
+- Action inputs: `TestActionInputsAreNotRunAsCode`.
+- Harm to the probed service: `test/chaos/load_test.go` and
+  `TestNoBurstAfterAPause`. Anything that sends more requests or opens more
+  connections needs a limit and a test here.
+- Leaks: `goleak` runs after all tests, and `TestNothingLeaksDuringARun` and
+  `TestLongRunsFitInMemory` watch memory. Do not store anything per request.
 
 ## Rules learned from mistakes
 
@@ -38,6 +52,8 @@ no test is not enough.
 - Every wait must end on a signal, and every read of a response must end on the
   timeout. After a 101 the context has no effect.
 - Do not assume a minimum size for a request or a connection's traffic.
+- Peak memory from rusage includes the parent process before exec. Read `VmHWM`.
+- A test with a tight deadline must not be parallel with heavy ones.
 - Try the command with stdin, with a terminal and without one. They differ.
 - URL queries, credentials, header values and command arguments must not reach
   any output. `TestSecretsStayOutOfReports` guards this.

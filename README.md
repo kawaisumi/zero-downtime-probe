@@ -132,6 +132,15 @@ deploy check asks something else: did anyone notice?
 
 Failures are listed under the second in which the request was due.
 
+## Load on your service
+
+`zdprobe` never sends more than `--rps` requests per second, plus at most one retry
+each, which Go makes when a reused connection breaks. When the service slows down or
+hangs, at most `--rps` × `--timeout` requests stay open, with some headroom and never
+more than 2000. It does not catch up in a burst after a pause, and it closes every
+connection when it ends. With the defaults, that is 20 requests per second and about
+40 open requests against a service that hangs.
+
 ## Limitations
 
 - **A short stall passes unless you set a latency limit.** A request that takes 1.7

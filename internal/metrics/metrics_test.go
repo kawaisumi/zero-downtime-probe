@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"runtime"
 	"testing"
 	"time"
 
@@ -9,6 +10,38 @@ import (
 
 func at(sec float64, class probe.Class, latency time.Duration) probe.Result {
 	return probe.Result{Offset: time.Duration(sec * float64(time.Second)), Class: class, Latency: latency, Mode: probe.Fresh}
+}
+
+func summarizeAll(rs []probe.Result) Summary {
+	var rec Recorder
+	for _, r := range rs {
+		rec.Add(r)
+	}
+	return rec.Summarize()
+}
+
+// One hour at 500 requests per second.
+func TestLongRunsFitInMemory(t *testing.T) {
+	const n = 1_800_000
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var rec Recorder
+	for i := range n {
+		class := probe.OK
+		if i%3 == 0 {
+			class = probe.ConnReset
+		}
+		rec.Add(at(float64(i)/500, class, time.Millisecond))
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if mb := (after.HeapAlloc - before.HeapAlloc) >> 20; mb > 20 {
+		t.Errorf("%d results take %d MB", n, mb)
+	}
+	if s := rec.Summarize(); s.Requests != n || s.Errors != n/3 {
+		t.Errorf("lost results: %d requests, %d errors", s.Requests, s.Errors)
+	}
 }
 
 func TestWindowsBridgeOneCleanSecond(t *testing.T) {
@@ -20,7 +53,7 @@ func TestWindowsBridgeOneCleanSecond(t *testing.T) {
 		}
 		rs = append(rs, at(float64(s), class, time.Millisecond))
 	}
-	w := summarize(rs).Windows
+	w := summarizeAll(rs).Windows
 	if len(w) != 2 || w[0].From != 2 || w[0].To != 4 || w[1].From != 7 || w[1].To != 7 {
 		t.Errorf("windows = %+v, want 2–4 and 7–7", w)
 	}
@@ -31,14 +64,14 @@ func TestPercentilesUseNearestRank(t *testing.T) {
 	for i := 1; i <= 100; i++ {
 		rs = append(rs, at(0, probe.OK, time.Duration(i)*time.Millisecond))
 	}
-	l := summarize(rs).Latency
+	l := summarizeAll(rs).Latency
 	if l.P50 != 50*time.Millisecond || l.P99 != 99*time.Millisecond || l.Max != 100*time.Millisecond {
 		t.Errorf("latency = %+v", l)
 	}
 }
 
 func TestFastFailuresDoNotImproveLatency(t *testing.T) {
-	s := summarize([]probe.Result{at(0, probe.OK, time.Second), at(0, probe.TCPDialErr, time.Microsecond)})
+	s := summarizeAll([]probe.Result{at(0, probe.OK, time.Second), at(0, probe.TCPDialErr, time.Microsecond)})
 	if s.Latency.Samples != 1 || s.Latency.P50 != time.Second {
 		t.Errorf("latency = %+v, want only the successful request", s.Latency)
 	}

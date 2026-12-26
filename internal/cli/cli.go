@@ -372,6 +372,9 @@ func parse(args []string) (config, error) {
 	if raw.timeout <= 0 || raw.timeout > time.Minute {
 		return cfg, errors.New("--timeout must be above 0 and at most 1m")
 	}
+	if raw.rps*raw.timeout.Seconds() > probe.MaxInFlight {
+		return cfg, fmt.Errorf("--rps times --timeout allows more than %d requests to be open at once, which could overload the service; lower one of them", probe.MaxInFlight)
+	}
 	if !hasCommand && raw.duration <= 0 {
 		return cfg, errors.New("--duration must be above 0")
 	}

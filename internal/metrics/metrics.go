@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sync"
@@ -11,37 +12,56 @@ import (
 )
 
 // Recorder collects results. It is safe for concurrent use.
+//
+// It keeps counts per second and 4 bytes of latency per request, not the
+// results themselves, so that even hours at the highest rate fit in memory.
 type Recorder struct {
 	mu      sync.Mutex
-	results []probe.Result
+	seconds []second // by index
+}
+
+type second struct {
+	modes  [2]modeCount // keepalive, fresh
+	causes map[Cause]int
+	hidden int
+}
+
+type modeCount struct {
+	requests, errors int
+	latencies        []uint32 // microseconds
+}
+
+func modeIndex(m probe.Mode) int {
+	if m == probe.Fresh {
+		return 1
+	}
+	return 0
 }
 
 // Add stores one result.
 func (r *Recorder) Add(res probe.Result) {
 	r.mu.Lock()
-	r.results = append(r.results, res)
-	r.mu.Unlock()
-}
-
-// CountBefore returns how many recorded requests were due before offset.
-func (r *Recorder) CountBefore(offset time.Duration) int {
-	r.mu.Lock()
 	defer r.mu.Unlock()
-	n := 0
-	for _, res := range r.results {
-		if res.Offset < offset {
-			n++
-		}
+	for int(res.Offset/time.Second) >= len(r.seconds) {
+		r.seconds = append(r.seconds, second{})
 	}
-	return n
-}
-
-// Summarize computes statistics for everything recorded so far.
-func (r *Recorder) Summarize() Summary {
-	r.mu.Lock()
-	results := slices.Clone(r.results)
-	r.mu.Unlock()
-	return summarize(results)
+	sec := &r.seconds[res.Offset/time.Second]
+	mode := &sec.modes[modeIndex(res.Mode)]
+	mode.requests++
+	if res.HasLatency() {
+		mode.latencies = append(mode.latencies, uint32(min(res.Latency.Microseconds(), math.MaxUint32)))
+	}
+	if res.Class == probe.OK {
+		return
+	}
+	mode.errors++
+	if sec.causes == nil {
+		sec.causes = map[Cause]int{}
+	}
+	sec.causes[Cause{Class: res.Class, Detail: res.Detail, Mode: res.Mode}]++
+	if res.Hidden {
+		sec.hidden++
+	}
 }
 
 // Summary describes a set of results.
@@ -103,113 +123,86 @@ type Window struct {
 // replaces pods one by one, and one clean second does not make two incidents.
 const maxGap = 1
 
-func summarize(results []probe.Result) Summary {
+// Summarize computes statistics for everything recorded so far.
+func (r *Recorder) Summarize() Summary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	var s Summary
-	s.Causes = causes(results)
-	s.Requests = len(results)
-	s.Latency = latency(results)
-
-	byMode := map[probe.Mode][]probe.Result{}
-	bySecond := map[int][]probe.Result{}
-	last := -1
-	for _, r := range results {
-		if r.Class != probe.OK {
-			s.Errors++
-		}
-		if r.Hidden {
-			s.Hidden++
-		}
-		byMode[r.Mode] = append(byMode[r.Mode], r)
-		sec := int(r.Offset / time.Second)
-		bySecond[sec] = append(bySecond[sec], r)
-		last = max(last, sec)
-	}
-
-	for _, mode := range []probe.Mode{probe.Keepalive, probe.Fresh} {
-		if rs := byMode[mode]; len(rs) > 0 {
-			s.Modes = append(s.Modes, ModeStats{mode, len(rs), countErrors(rs), latency(rs).P99})
-		}
-	}
-
-	var open []probe.Result
+	var byMode [2]modeCount
+	total := map[Cause]int{}
+	open := map[Cause]int{} // causes in the window being built
 	var win Window
-	flush := func() {
+	closeWindow := func() {
 		if len(open) > 0 {
-			win.Errors, win.Causes = len(open), causes(open)
+			win.Causes = sortCauses(open)
 			s.Windows = append(s.Windows, win)
-			open = nil
+			open = map[Cause]int{}
 		}
 	}
-	for i := 0; i <= last; i++ {
-		rs := bySecond[i]
-		sec := Second{i, len(rs), countErrors(rs), latency(rs).P99}
-		s.Seconds = append(s.Seconds, sec)
-		if sec.Errors == 0 {
+
+	for i, sec := range r.seconds {
+		out := Second{Index: i}
+		var latencies []uint32
+		for m, c := range sec.modes {
+			out.Requests += c.requests
+			out.Errors += c.errors
+			latencies = append(latencies, c.latencies...)
+			byMode[m].requests += c.requests
+			byMode[m].errors += c.errors
+			byMode[m].latencies = append(byMode[m].latencies, c.latencies...)
+		}
+		out.P99 = percentiles(latencies).P99
+		s.Seconds = append(s.Seconds, out)
+		s.Requests += out.Requests
+		s.Errors += out.Errors
+		s.Hidden += sec.hidden
+		if out.Errors == 0 {
 			continue
 		}
 		if len(open) == 0 || i-win.To > maxGap+1 {
-			flush()
+			closeWindow()
 			win = Window{From: i}
 		}
 		win.To = i
-		for _, r := range rs {
-			if r.Class != probe.OK {
-				open = append(open, r)
-			}
+		win.Errors += out.Errors
+		for c, n := range sec.causes {
+			open[c] += n
+			total[c] += n
 		}
 	}
-	flush()
+	closeWindow()
+
+	s.Causes = sortCauses(total)
+	for m, mode := range []probe.Mode{probe.Keepalive, probe.Fresh} {
+		if c := byMode[m]; c.requests > 0 {
+			s.Modes = append(s.Modes, ModeStats{mode, c.requests, c.errors, percentiles(c.latencies).P99})
+		}
+	}
+	s.Latency = percentiles(append(byMode[0].latencies, byMode[1].latencies...))
 	return s
 }
 
-func countErrors(rs []probe.Result) int {
-	n := 0
-	for _, r := range rs {
-		if r.Class != probe.OK {
-			n++
-		}
-	}
-	return n
-}
-
-func causes(rs []probe.Result) []Cause {
-	counts := map[Cause]int{}
-	for _, r := range rs {
-		if r.Class != probe.OK {
-			counts[Cause{Class: r.Class, Detail: r.Detail, Mode: r.Mode}]++
-		}
-	}
+func sortCauses(counts map[Cause]int) []Cause {
 	out := make([]Cause, 0, len(counts))
 	for c, n := range counts {
 		c.Count = n
 		out = append(out, c)
 	}
 	slices.SortFunc(out, func(a, b Cause) int {
-		if a.Count != b.Count {
-			return b.Count - a.Count
-		}
-		ka, kb := string(a.Class)+a.Detail+string(a.Mode), string(b.Class)+b.Detail+string(b.Mode)
-		if ka < kb {
-			return -1
-		}
-		return 1
+		return cmp.Or(b.Count-a.Count, cmp.Compare(a.Class, b.Class), cmp.Compare(a.Detail, b.Detail), cmp.Compare(a.Mode, b.Mode))
 	})
 	return out
 }
 
-func latency(rs []probe.Result) Latency {
-	var ds []time.Duration
-	for _, r := range rs {
-		if r.HasLatency() {
-			ds = append(ds, r.Latency)
-		}
-	}
-	if len(ds) == 0 {
+// percentiles sorts us in place.
+func percentiles(us []uint32) Latency {
+	if len(us) == 0 {
 		return Latency{}
 	}
-	slices.Sort(ds)
+	slices.Sort(us)
 	at := func(p float64) time.Duration {
-		return ds[max(0, int(math.Ceil(p*float64(len(ds))))-1)]
+		return time.Duration(us[max(0, int(math.Ceil(p*float64(len(us))))-1)]) * time.Microsecond
 	}
-	return Latency{Samples: len(ds), P50: at(0.50), P95: at(0.95), P99: at(0.99), Max: ds[len(ds)-1]}
+	return Latency{Samples: len(us), P50: at(0.50), P95: at(0.95), P99: at(0.99), Max: at(1)}
 }
