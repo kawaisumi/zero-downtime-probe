@@ -124,10 +124,30 @@ func TestRandomClosesAreCountedExactly(t *testing.T) {
 				ok(w, r)
 			})
 			r := zdprobe(t, "--url", url, "--rps", "100", "--duration", "3s")
-			if int64(r.Errors) != drops.Load() {
-				t.Errorf("%d failures reported, the server dropped %d\n%s", r.Errors, drops.Load(), r.terminal)
-			}
+			r.requireDrops(t, int(drops.Load()))
 		})
+	}
+}
+
+// Many requests at once on one set of connections, so that retries often meet
+// another connection that breaks too.
+func TestDoubleDropsAreCountedExactly(t *testing.T) {
+	t.Parallel()
+	var drops atomic.Int64
+	seen := newSeen()
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if reused := seen(r.RemoteAddr); reused && rand.Float64() < 0.5 {
+			drops.Add(1)
+			hangUp(w, false)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+		ok(w, r)
+	})
+	r := zdprobe(t, "--url", url, "--rps", "100", "--connections", "1", "--connection-mode", "keepalive", "--duration", "3s")
+	r.requireDrops(t, int(drops.Load()))
+	if r.Errors == r.HiddenRetries {
+		t.Error("no retry failed, so this proves nothing")
 	}
 }
 

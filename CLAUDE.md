@@ -74,6 +74,8 @@ them on every push and pull request.
   reader must not hold up requests or signals. `TestStuckOutputDoesNotHoldUpTheRun`.
 - A cluster test must not hang on luck. Work out how many requests are in progress
   when a pod gets killed, and raise the rate until it cannot be zero.
+- A retry can fail too, so failures and drops on the server are not always equal.
+  Compare them with `requireDrops`, which stays exact on a slow machine.
 - In a cluster, a new Service port refuses connections for a moment after the
   rollout is ready. Wait before the first probe.
 

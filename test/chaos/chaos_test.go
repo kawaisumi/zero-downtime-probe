@@ -145,6 +145,17 @@ func (r result) requireOnly(t *testing.T, class string) {
 	}
 }
 
+// requireDrops checks that the report accounts for every request that the server
+// dropped on a reused connection. A retry usually gets a new connection and works,
+// so the failure is hidden. When the machine is slow, more connections pile up, and
+// the retry can meet another old one. That is one visible failure and two drops.
+func (r result) requireDrops(t *testing.T, drops int) {
+	t.Helper()
+	if visible := r.Errors - r.HiddenRetries; r.HiddenRetries+2*visible != drops || drops > 0 && r.HiddenRetries == 0 {
+		t.Errorf("the server dropped %d, but the report has %d failures of which %d hidden\n%s", drops, r.Errors, r.HiddenRetries, r.terminal)
+	}
+}
+
 func ok(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") }
 
 func serve(t *testing.T, h http.HandlerFunc) string {
@@ -264,9 +275,7 @@ func TestHiddenRetryIsCaught(t *testing.T) {
 		r := zdprobe(t, "--url", url, "--rps", "50", "--duration", "2s", "--connection-mode", "keepalive")
 		r.requireExit(t, 1)
 		r.requireOnly(t, "CONN_RESET_OR_EOF")
-		if int64(r.Errors) != drops.Load() || r.HiddenRetries != r.Errors {
-			t.Errorf("reset=%v: server dropped %d, report has %d failures of which %d hidden", reset, drops.Load(), r.Errors, r.HiddenRetries)
-		}
+		r.requireDrops(t, int(drops.Load()))
 		if !strings.Contains(r.markdown, "were hidden") {
 			t.Error("the Markdown report does not explain hidden retries")
 		}

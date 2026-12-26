@@ -91,9 +91,7 @@ func TestHiddenRetryIsCaughtForShortRequests(t *testing.T) {
 		r := zdprobe(t, "--url", s.URL, "--insecure", "--header", "User-Agent: x", "--rps", "50", "--duration", "1s", "--connection-mode", "keepalive")
 		s.Close()
 		r.requireExit(t, 1)
-		if r.Errors != len(conns) || r.HiddenRetries != r.Errors {
-			t.Errorf("tls=%v: server dropped %d, report has %d failures of which %d hidden", useTLS, len(conns), r.Errors, r.HiddenRetries)
-		}
+		r.requireDrops(t, len(conns))
 	}
 }
 
