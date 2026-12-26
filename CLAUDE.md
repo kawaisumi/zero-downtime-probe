@@ -69,9 +69,16 @@ them on every push and pull request.
 - A pass is a promise. When a run cannot have seen everything, the report must say
   so, and a hint that is always there is not read. Add each new case to
   `test/chaos/guidance_test.go`, with one where the hint must stay away.
+- `DROPPED` says nothing about the service. Leave it out before judging the service
+  or advising anything, above all a rollback. `TestEnding` and
+  `TestBrokenProberDoesNotBlameTheService`.
+- Killing the command also kills a zdprobe inside it, which can then not stop its own
+  command. Outer deadlines must be longer than inner ones, and nothing is killed
+  without a signal and some time first. `TestCancelledNestedRunStopsTheDeploy`.
 - Do not blame a deploy that did not run, or Kubernetes when it may not be there.
-- Print from the request goroutines only through `announce` in `runner.go`. A stuck
-  reader must not hold up requests or signals. `TestStuckOutputDoesNotHoldUpTheRun`.
+- Never wait for output without a limit: use `Logf` in `runner.go`, and `announce` in
+  request goroutines. This went wrong twice, once for requests and once for signals.
+  `TestStuckOutputDoesNotHoldUpTheRun`, `TestSignalEndsTheRunWithAStuckReader`.
 - A cluster test must not hang on luck. Work out how many requests are in progress
   when a pod gets killed, and raise the rate until it cannot be zero.
 - A retry can fail too, so failures and drops on the server are not always equal.

@@ -10,7 +10,7 @@ inputs:
     description: Bash script that deploys. Leave it empty to probe for a fixed time.
     default: ""
   flags:
-    description: More zdprobe flags, one per line, such as --max-p99=300ms
+    description: More zdprobe flags, one per line, such as --max-second-p99=1s
     default: ""
 
 outputs:

@@ -36,9 +36,9 @@ type Data struct {
 	Checks   []gate.Check
 	Verdict  Verdict
 	ExitCode int
-	// LatencyLimited is set when any latency limit applies.
-	LatencyLimited bool
-	Cooldown       time.Duration
+	Limits   gate.Limits
+	Warmup   time.Duration
+	Cooldown time.Duration
 	// Kubernetes is set when the command mentions a Kubernetes tool.
 	Kubernetes bool
 }
@@ -62,6 +62,9 @@ func (d Data) headline() string {
 		}
 		return fmt.Sprintf("PASS: %d of %d requests failed, within the limits", s.Errors, s.Requests)
 	case WarmupFailed:
+		if s.OnlyDropped() {
+			return "DEPLOY NOT RUN: this machine could not check the service"
+		}
 		return "DEPLOY NOT RUN: the service was already failing before the deploy"
 	case CommandFailed:
 		if d.Outcome.Command.StartError != "" {
@@ -94,22 +97,31 @@ func (d Data) hints() []string {
 		}
 	}
 	// Without a deploy, or when nothing ever worked, a deploy is not the reason.
-	neverWorked := s.Requests > 0 && s.Errors == s.Requests && slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class != probe.Dropped })
+	neverWorked := s.Requests > 0 && s.Errors == s.Requests && !s.OnlyDropped()
 	if neverWorked {
 		add(neverWorkedHint(s.Causes))
 	}
-	if d.Verdict == WarmupFailed {
+	if d.Verdict == WarmupFailed && !s.OnlyDropped() {
 		if !neverWorked {
 			add("The service was unstable before the deploy, so look for the reason there.")
 		}
 		add("The command was not run. " + runner.DeployAnyway + ". Failures from before the repair then still count, so expect a FAIL.")
 	}
+	// A deploy that repairs the service did not cause the failures before it.
+	repair := cmd != nil && d.Warmup == 0 && !neverWorked && len(s.Windows) > 0 && s.Windows[0].From == 0 && !s.OnlyDropped()
+	if repair {
+		add("Requests failed from the very start, so these failures may be older than the deploy.")
+	}
 	for _, c := range s.Causes {
-		if c.Class != probe.Dropped && (neverWorked || d.Verdict == WarmupFailed) {
+		if c.Class != probe.Dropped && (neverWorked || d.Verdict == WarmupFailed || repair && len(s.Windows) == 1) {
 			continue
 		}
 		switch c.Class {
 		case probe.ConnReset:
+			if s.Errors <= 2 && c.Mode == probe.Keepalive {
+				add("CONN_RESET_OR_EOF: the server closed a reused connection just as a request was sent. That happens when a process exits without finishing its requests, but now and then also when the server closes idle connections. If it happens without a deploy too, allow a small --max-error-rate.")
+				continue
+			}
 			add("CONN_RESET_OR_EOF: the server closed connections that still had requests on them, as a process does when it exits at once. Finish open requests on SIGTERM. On Kubernetes, also add a preStop sleep, so that traffic moves away first.")
 		case probe.TCPDialErr:
 			add("TCP_DIAL_ERR: nothing was listening. Usually the old process stopped before the new one accepted connections. Start the new one first, and stop the old one once traffic has moved. On Kubernetes, check the readiness probe, and add a preStop sleep so that endpoints update before the process exits.")
@@ -128,16 +140,37 @@ func (d Data) hints() []string {
 		}
 	}
 	timedOut := slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class == probe.Timeout })
-	if !d.LatencyLimited && !timedOut && s.Latency.Max >= slowNote {
-		add(fmt.Sprintf("The slowest request took %s, and no latency limit is set. Add --max-second-p99 to fail on short stalls.", gate.Millis(s.Latency.Max)))
+	if !timedOut && s.Latency.Max >= slowNote && d.stallUnseen() {
+		add(fmt.Sprintf("The slowest request took %s, and no limit covers short stalls. Add --max-second-p99 to fail on them.", gate.Millis(s.Latency.Max)))
 	}
-	if cmd != nil && cmd.Started && !cmd.Failed() {
+	if d.Verdict == Pass && d.Config.RPS > 0 && d.Config.RPS < 1 {
+		add(fmt.Sprintf("At %g requests/s, an interruption shorter than %.0fs can go unnoticed. Raise --rps.", d.Config.RPS, 1/d.Config.RPS))
+	}
+	state, last := ending(s.Seconds)
+	succeeded := cmd != nil && cmd.Started && !cmd.Failed()
+	if (d.Verdict == Pass || d.Verdict == Fail) && !neverWorked {
+		switch state {
+		case endDown:
+			h := fmt.Sprintf("Every request in the last %ds failed, so the service may still be down.", last)
+			if succeeded {
+				h += " The command succeeded, so the new version may be broken: check it, and consider rolling back."
+			}
+			add(h)
+		case endFailing:
+			add(fmt.Sprintf("Some requests still failed in the last %ds, so the problem may not be over. Check the service.", last))
+		case endUnknown:
+			add("When probing ended, this machine could not send requests, so nothing is known about the service at that time. Check it yourself.")
+		}
+	}
+	if cmd != nil && cmd.Failed() && cmd.ExitCode == 1 && strings.TrimSuffix(cmd.Name, ".exe") == "zdprobe" {
+		add("The inner zdprobe found failures, but the command inside it succeeded, so the new version is probably live. Do not deploy again because of this result.")
+	}
+	if succeeded {
 		took := cmd.EndAt - cmd.StartAt
-		switch {
-		case d.Verdict == Fail && neverWorked:
-		case d.Verdict == Fail && downAtEnd(s.Seconds):
-			add("The service was still failing when probing ended, although the command succeeded. This is more than a short interruption: check the new version, and consider rolling back.")
-		case d.Verdict == Fail:
+		if cmd.Watched == 0 {
+			add("No request was sent after the command started, so this run saw nothing of the deploy. Raise --rps or --cooldown.")
+		}
+		if d.Verdict == Fail && !neverWorked && state != endDown {
 			add("The command itself succeeded, so the new version is probably live. Do not deploy again because of this result: that repairs nothing, and can drop requests again.")
 		}
 		// Both may apply: a quick command does not make the old pods go away.
@@ -151,14 +184,52 @@ func (d Data) hints() []string {
 	return out
 }
 
-// downAtEnd reports whether every request in the last second failed.
-func downAtEnd(seconds []metrics.Second) bool {
+// stallUnseen reports whether a short stall can pass the latency limits. A limit
+// on the whole run's P99 does not see one, because it affects too few requests.
+func (d Data) stallUnseen() bool {
+	l := d.Limits
+	if l.MaxSecondP99 != nil {
+		return false
+	}
+	// Within the user's own limit it is not slow, and beyond it the run failed.
+	return l.MaxP99 == nil || d.Outcome.Summary.Latency.Max > *l.MaxP99 && d.Outcome.Summary.Latency.P99 <= *l.MaxP99
+}
+
+type endState int
+
+const (
+	endHealthy endState = iota
+	endFailing          // some of the last requests failed
+	endDown             // all of them did
+	endUnknown          // this machine could not send any
+)
+
+// endSample is how many requests it takes to call the service down. One lost
+// request at a low rate must not lead to a rollback.
+const endSample = 5
+
+// ending looks at the last requests of the run, and says how many seconds they
+// cover. Requests that never left this machine say nothing about the service.
+func ending(seconds []metrics.Second) (state endState, last int) {
+	sent, failed := 0, 0
 	for _, sec := range slices.Backward(seconds) {
-		if sec.Requests > 0 {
-			return sec.Errors == sec.Requests
+		if sent == 0 && sec.Dropped > 0 && sec.Dropped == sec.Requests {
+			return endUnknown, 0
+		}
+		last++
+		sent += sec.Requests - sec.Dropped
+		failed += sec.Errors - sec.Dropped
+		if sent >= endSample {
+			break
 		}
 	}
-	return false
+	switch {
+	case failed == 0:
+		return endHealthy, last
+	case failed == sent && sent >= endSample:
+		return endDown, last
+	}
+	return endFailing, last
 }
 
 // neverWorkedHint is for a run without a single success. That is rarely downtime,

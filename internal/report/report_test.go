@@ -6,10 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kawaisumi/zero-downtime-probe/internal/gate"
 	"github.com/kawaisumi/zero-downtime-probe/internal/metrics"
 	"github.com/kawaisumi/zero-downtime-probe/internal/probe"
 	"github.com/kawaisumi/zero-downtime-probe/internal/runner"
@@ -64,7 +66,7 @@ func TestDroppedRequestsAreNotAWrongSetting(t *testing.T) {
 	var rec metrics.Recorder
 	rec.Add(probe.Result{Class: probe.Dropped, Detail: "this machine was paused or overloaded"})
 	hints := Data{Outcome: runner.Outcome{Summary: rec.Summarize()}, Verdict: Fail}.hints()
-	if len(hints) != 1 || !strings.HasPrefix(hints[0], "DROPPED") {
+	if !strings.HasPrefix(hints[0], "DROPPED") || strings.Contains(strings.Join(hints, " "), "--url") {
 		t.Errorf("got %q", hints)
 	}
 }
@@ -108,6 +110,103 @@ func TestReadmeCoversTheJSON(t *testing.T) {
 	for name := range shown {
 		if _, ok := fields[name]; !ok {
 			t.Errorf("the sample has %s, which does not exist", name)
+		}
+	}
+}
+
+func run(results ...probe.Result) metrics.Summary {
+	var rec metrics.Recorder
+	for _, r := range results {
+		rec.Add(r)
+	}
+	return rec.Summarize()
+}
+
+// each makes n results in one second.
+func each(second, n int, class probe.Class) []probe.Result {
+	out := make([]probe.Result, n)
+	for i := range out {
+		out[i] = probe.Result{Offset: time.Duration(second) * time.Second, Class: class, Detail: "x"}
+	}
+	return out
+}
+
+// What a run says about its end can lead to a rollback, so it must be right.
+func TestEnding(t *testing.T) {
+	for name, c := range map[string]struct {
+		results [][]probe.Result
+		want    endState
+	}{
+		"healthy":                 {[][]probe.Result{each(0, 20, probe.HTTP5xx), each(1, 20, probe.OK)}, endHealthy},
+		"down":                    {[][]probe.Result{each(0, 20, probe.OK), each(1, 20, probe.HTTP5xx)}, endDown},
+		"some fail":               {[][]probe.Result{each(0, 20, probe.OK), each(1, 19, probe.OK), each(1, 1, probe.HTTP5xx)}, endFailing},
+		"one lost at a low rate":  {[][]probe.Result{each(0, 1, probe.OK), each(1, 1, probe.OK), each(2, 1, probe.HTTP5xx)}, endFailing},
+		"this machine is broken":  {[][]probe.Result{each(0, 20, probe.OK), each(1, 20, probe.Dropped)}, endUnknown},
+		"partly sent and healthy": {[][]probe.Result{each(0, 20, probe.OK), each(1, 10, probe.Dropped), each(1, 10, probe.OK)}, endHealthy},
+		"partly sent and down":    {[][]probe.Result{each(0, 20, probe.OK), each(1, 10, probe.Dropped), each(1, 10, probe.HTTP5xx)}, endDown},
+	} {
+		if got, _ := ending(run(slices.Concat(c.results...)...).Seconds); got != c.want {
+			t.Errorf("%s: got %d, want %d", name, got, c.want)
+		}
+	}
+}
+
+func hintsFor(s metrics.Summary, d Data) string {
+	d.Outcome.Summary = s
+	return strings.Join(d.hints(), "\n")
+}
+
+func TestBrokenProberDoesNotBlameTheService(t *testing.T) {
+	deployed := &runner.Command{Name: "sh", Started: true, EndAt: time.Minute, Watched: 9}
+	d := Data{Verdict: Fail, Warmup: time.Second, Outcome: runner.Outcome{Command: deployed}}
+	got := hintsFor(run(slices.Concat(each(0, 20, probe.OK), each(1, 20, probe.Dropped))...), d)
+	if strings.Contains(got, "rolling back") || !strings.Contains(got, "nothing is known about the service") {
+		t.Errorf("after a deploy: %s", got)
+	}
+
+	d = Data{Verdict: WarmupFailed, Outcome: runner.Outcome{Command: &runner.Command{Name: "sh"}}}
+	d.Outcome.Summary = run(slices.Concat(each(0, 20, probe.OK), each(1, 20, probe.Dropped))...)
+	got = d.headline() + "\n" + strings.Join(d.hints(), "\n")
+	if strings.Contains(got, "--warmup 0") || strings.Contains(got, "service was") || !strings.Contains(got, "this machine could not") {
+		t.Errorf("before a deploy: %s", got)
+	}
+}
+
+func TestCooldownHintAtTheGracePeriod(t *testing.T) {
+	for cooldown, want := range map[time.Duration]bool{30 * time.Second: true, 31 * time.Second: false} {
+		d := Data{Verdict: Pass, Kubernetes: true, Cooldown: cooldown, Outcome: runner.Outcome{Command: &runner.Command{Name: "sh", Started: true, EndAt: time.Minute, Watched: 9}}}
+		if got := hintsFor(run(each(0, 20, probe.OK)...), d); strings.Contains(got, "Use --cooldown 35s") != want {
+			t.Errorf("cooldown %s: %q", cooldown, got)
+		}
+	}
+}
+
+func TestStallHintKnowsTheLimits(t *testing.T) {
+	stall := run(append(each(0, 200, probe.OK), probe.Result{Latency: 900 * time.Millisecond})...)
+	ms := func(n int) *time.Duration { d := time.Duration(n) * time.Millisecond; return &d }
+	for _, c := range []struct {
+		limits gate.Limits
+		want   bool
+	}{
+		{gate.Limits{}, true},
+		{gate.Limits{MaxP99: ms(300)}, true},
+		{gate.Limits{MaxP99: ms(1000)}, false}, // the user calls this normal
+		{gate.Limits{MaxSecondP99: ms(1000)}, false},
+	} {
+		if got := hintsFor(stall, Data{Verdict: Pass, Limits: c.limits}); strings.Contains(got, "short stalls") != c.want {
+			t.Errorf("%+v: %q", c.limits, got)
+		}
+	}
+}
+
+func TestSingleResetMayBeAnIdleClose(t *testing.T) {
+	for n, want := range map[int]bool{1: true, 20: false} {
+		s := run(slices.Concat(each(0, 20, probe.OK), each(1, n, probe.ConnReset), each(2, 20, probe.OK))...)
+		for i := range s.Causes {
+			s.Causes[i].Mode = probe.Keepalive
+		}
+		if got := hintsFor(s, Data{Verdict: Fail}); strings.Contains(got, "idle connections") != want {
+			t.Errorf("%d resets: %q", n, got)
 		}
 	}
 }

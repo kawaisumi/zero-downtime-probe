@@ -243,7 +243,7 @@ func TestStallWithoutLatencyLimitIsPointedOut(t *testing.T) {
 	})
 	r := zdprobe(t, "--url", url, "--rps", "10", "--duration", "300ms")
 	r.requireExit(t, 0)
-	if !strings.Contains(r.terminal, "no latency limit is set") {
+	if !strings.Contains(r.terminal, "no limit covers short stalls") {
 		t.Errorf("no hint about the slow requests:\n%s", r.terminal)
 	}
 }

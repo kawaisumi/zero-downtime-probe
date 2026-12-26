@@ -506,11 +506,31 @@ func TestSecretsStayOutOfReports(t *testing.T) {
 	target := strings.Replace(url, "http://", "http://user:hunter2@", 1) + "/path?token=hunter2"
 	r := zdprobe(t, "--url", target, "--header", "X-Key: hunter2", "--rps", "20", "--warmup", "0", "--cooldown", "0", "--", "sh", "-c", "sleep 0.3 # hunter2")
 	r.requireExit(t, 1)
-	if strings.Contains(r.terminal+r.markdown+r.stderr, "hunter2") {
-		t.Errorf("a secret leaked:\n%s\n%s", r.terminal, r.markdown)
+	noSecret := func(r result) {
+		t.Helper()
+		if strings.Contains(r.terminal+r.markdown+r.stderr, "hunter2") {
+			t.Errorf("a secret leaked:\n%s\n%s\n%s", r.stderr, r.terminal, r.markdown)
+		}
 	}
+	noSecret(r)
 	if !strings.Contains(r.markdown, "/path") {
 		t.Error("the path should be kept")
+	}
+
+	// The lines on stderr differ with a warmup, healthy or not.
+	for healthy, want := range map[bool]int{true: 0, false: 4} {
+		url := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+			if !healthy {
+				w.WriteHeader(500)
+			}
+		})
+		target := strings.Replace(url, "http://", "http://user:hunter2@", 1) + "/?token=hunter2"
+		r := zdprobe(t, "--url", target, "--header", "X-Key: hunter2", "--warmup", "300ms", "--cooldown", "300ms", "--", "sh", "-c", "true # hunter2")
+		r.requireExit(t, want)
+		if !strings.Contains(r.stderr, "checking the service for 300ms") {
+			t.Errorf("no line at the start:\n%s", r.stderr)
+		}
+		noSecret(r)
 	}
 }
 

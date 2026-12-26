@@ -49,7 +49,7 @@ Examples:
   zdprobe run --url https://api.example.com/health -- ./deploy.sh
   zdprobe run --url https://api.example.com/health --cooldown 35s -- \
     sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web --timeout=5m'
-  zdprobe run --url https://api.example.com/health --duration 90s --max-p99 300ms
+  zdprobe run --url https://api.example.com/health --duration 90s --max-second-p99 1s
 
 Exit codes:
   0  every limit was met
@@ -148,8 +148,8 @@ func run(cfg config, stdout, stderr io.Writer) int {
 	cfg.opts.Logf = func(format string, a ...any) { fmt.Fprintf(stderr, "zdprobe: "+format+"\n", a...) }
 	outcome := runner.Run(cfg.opts)
 
-	d := report.Data{Version: Version(), Config: cfg.opts.Probe, Outcome: outcome, LatencyLimited: cfg.limits.MaxP99 != nil || cfg.limits.MaxSecondP99 != nil,
-		Cooldown: cfg.opts.Cooldown, Kubernetes: mentionsKubernetes(cfg.opts.Command)}
+	d := report.Data{Version: Version(), Config: cfg.opts.Probe, Outcome: outcome, Limits: cfg.limits,
+		Warmup: cfg.opts.Warmup, Cooldown: cfg.opts.Cooldown, Kubernetes: mentionsKubernetes(cfg.opts.Command)}
 	switch cmd := outcome.Command; {
 	case outcome.Interrupted != nil:
 		d.Verdict, d.ExitCode = report.Interrupted, runner.ExitCodeFor(outcome.Interrupted)
@@ -160,6 +160,10 @@ func run(cfg config, stdout, stderr io.Writer) int {
 	}
 	if d.Verdict != report.WarmupFailed {
 		d.Checks = gate.Evaluate(outcome.Summary, cfg.limits)
+	}
+	if cmd := outcome.Command; d.Verdict == "" && cmd != nil && cmd.Watched == 0 {
+		// A run that saw nothing of the deploy cannot vouch for it.
+		d.Checks = append(d.Checks, gate.Check{Name: "requests since the command started", Limit: "at least 1", Actual: "0"})
 	}
 	if d.Verdict == "" {
 		d.Verdict, d.ExitCode = report.Pass, ExitPass
@@ -451,9 +455,18 @@ func parse(args []string) (config, error) {
 			RPS: raw.rps, Timeout: raw.timeout, Mode: mode, Connections: raw.connections, Insecure: raw.insecure, Expect: expect,
 		},
 		Duration: raw.duration, Command: command, Warmup: raw.warmup, Cooldown: raw.cooldown,
-		MaxErrorRate: cfg.limits.MaxErrorRate, KillAfter: 10 * time.Second,
+		MaxErrorRate: cfg.limits.MaxErrorRate, KillAfter: killAfter(os.Getenv(runner.KillAfterEnv)),
 	}
 	return cfg, nil
+}
+
+// killAfter is shorter for a zdprobe inside another one, which sets env.
+func killAfter(env string) time.Duration {
+	const normal = 10 * time.Second
+	if d, err := time.ParseDuration(env); err == nil && d > 0 && d < normal {
+		return d
+	}
+	return normal
 }
 
 var standardMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}

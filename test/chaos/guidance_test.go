@@ -118,6 +118,8 @@ func TestRepairDeploy(t *testing.T) {
 	r := zdprobe(t, "--url", app, "--warmup", "0", "--cooldown", "1500ms", "--", "sh", "-c", "sleep 0.3; curl -s "+repair)
 	r.requireExit(t, 1)
 	r.requireHint(t, "Do not deploy again", true)
+	r.requireHint(t, "may be older than the deploy", true)
+	r.requireHint(t, "a load balancer or ingress usually sends this", false)
 }
 
 func TestFailureSaysWhatToDoNext(t *testing.T) {
@@ -187,7 +189,7 @@ func TestTimeoutsAreNotAlsoCalledSlow(t *testing.T) {
 	url := serve(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	r := zdprobe(t, "--url", url, "--timeout", "600ms", "--duration", "200ms")
 	r.requireExit(t, 1)
-	r.requireHint(t, "no latency limit is set", false)
+	r.requireHint(t, "no limit covers short stalls", false)
 }
 
 // During the run, stderr says that it started and that something broke, once.
@@ -255,7 +257,70 @@ func TestNestedRuns(t *testing.T) {
 		want         int
 	}{{good, good, 0}, {good, bad, 3}, {bad, good, 4}} {
 		r := zdprobe(t, "--url", c.outer, "--warmup", "300ms", "--cooldown", "300ms", "--",
-			bin, "run", "--url", c.inner, "--warmup", "300ms", "--cooldown", "300ms", "--", "true")
+			bin, "run", "--url", c.inner, "--warmup", "0", "--cooldown", "300ms", "--", "true")
 		r.requireExit(t, c.want)
+		r.requireHint(t, "Do not deploy again", c.want == 3)
 	}
+}
+
+// A limit on the whole run's P99 does not see a stall that hits few requests.
+func TestStallBelowTheRunP99IsPointedOut(t *testing.T) {
+	t.Parallel()
+	var n atomic.Int64
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 50 {
+			time.Sleep(700 * time.Millisecond)
+		}
+		ok(w, r)
+	})
+	r := zdprobe(t, "--url", url, "--rps", "200", "--duration", "2s", "--max-p99", "300ms")
+	r.requireExit(t, 0)
+	r.requireHint(t, "no limit covers short stalls", true)
+}
+
+// At a very low rate, no request may fall into the whole deploy.
+func TestDeployThatNobodyWatchedDoesNotPass(t *testing.T) {
+	t.Parallel()
+	needShell(t)
+	url := serve(t, ok)
+	r := zdprobe(t, "--url", url, "--rps", "0.05", "--warmup", "200ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 1")
+	r.requireExit(t, 1)
+	r.requireHint(t, "saw nothing of the deploy", true)
+
+	r = zdprobe(t, "--url", url, "--rps", "0.5", "--warmup", "200ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 2.2")
+	r.requireExit(t, 0)
+	r.requireHint(t, "an interruption shorter than 2s can go unnoticed", true)
+	r.requireHint(t, "saw nothing of the deploy", false)
+}
+
+// An error budget must not hide a service that went down and stayed down.
+func TestPassWithAServiceThatIsDownSaysSo(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	url := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		if time.Since(start) > 1500*time.Millisecond {
+			w.WriteHeader(503)
+		}
+	})
+	r := zdprobe(t, "--url", url, "--rps", "50", "--duration", "3s", "--max-error-rate", "90%")
+	r.requireExit(t, 0)
+	r.requireHint(t, "the service may still be down", true)
+	r.requireHint(t, "rolling back", false) // there was no deploy
+}
+
+// The service was fine for some of the warmup, so this is not a wrong setting,
+// and no deploy is to blame.
+func TestUnstableServiceBeforeTheDeploy(t *testing.T) {
+	t.Parallel()
+	needShell(t)
+	var n atomic.Int64
+	url := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		if n.Add(1)%2 == 0 {
+			hangUp(w, true)
+		}
+	})
+	r := zdprobe(t, "--url", url, "--warmup", "500ms", "--", "true")
+	r.requireExit(t, 4)
+	r.requireHint(t, "unstable before the deploy", true)
+	r.requireHint(t, "CONN_RESET_OR_EOF: ", false)
 }

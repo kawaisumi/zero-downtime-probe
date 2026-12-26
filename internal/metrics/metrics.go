@@ -84,6 +84,12 @@ type Summary struct {
 	Windows  []Window
 }
 
+// OnlyDropped reports whether every failure happened on this machine, so that
+// nothing speaks against the service.
+func (s Summary) OnlyDropped() bool {
+	return s.Errors > 0 && !slices.ContainsFunc(s.Causes, func(c Cause) bool { return c.Class != probe.Dropped })
+}
+
 // ErrorRate is the share of failed requests, from 0 to 1.
 func (s Summary) ErrorRate() float64 {
 	if s.Requests == 0 {
@@ -117,6 +123,7 @@ type ModeStats struct {
 type Second struct {
 	Index            int
 	Requests, Errors int
+	Dropped          int // errors that say nothing about the service
 	P99              time.Duration
 }
 
@@ -161,6 +168,11 @@ func (r *Recorder) Summarize() Summary {
 			byMode[m].latencies = append(byMode[m].latencies, c.latencies...)
 		}
 		out.P99 = percentiles(latencies).P99
+		for c, n := range sec.causes {
+			if c.Class == probe.Dropped {
+				out.Dropped += n
+			}
+		}
 		s.Seconds = append(s.Seconds, out)
 		s.Requests += out.Requests
 		s.Errors += out.Errors

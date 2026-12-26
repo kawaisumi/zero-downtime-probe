@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,8 @@ type Options struct {
 	Logf           func(format string, args ...any)
 	// Signals carries interrupts for this process.
 	Signals <-chan os.Signal
-	// KillAfter is how long an interrupted Command may take to exit.
+	// KillAfter is how long an interrupted Command may take to exit. After a
+	// second signal it is a fifth of that.
 	KillAfter time.Duration
 }
 
@@ -50,13 +52,20 @@ type Outcome struct {
 type Command struct {
 	// Name is the program only. Arguments often hold secrets, and reports get
 	// pasted into pull requests.
-	Name            string
-	Started         bool // false when the warmup failed, so the command never ran
-	StartAt, EndAt  time.Duration
-	ExitCode        int // -1 when a signal ended the command
-	StartError      string
+	Name           string
+	Started        bool // false when the warmup failed, so the command never ran
+	StartAt, EndAt time.Duration
+	ExitCode       int // -1 when a signal ended the command
+	StartError     string
+	// Watched is how many requests were sent from the start of the command on.
+	Watched         int
 	KilledByTimeout bool
 }
+
+// KillAfterEnv tells a zdprobe inside the command how long it has to stop its own
+// command. It must be done before the outer one kills it, because then nobody is
+// left to stop the innermost command.
+const KillAfterEnv = "ZDPROBE_KILL_AFTER"
 
 // Failed reports whether the command ran and did not succeed.
 func (c *Command) Failed() bool { return c.Started && c.ExitCode != 0 || c.StartError != "" }
@@ -70,7 +79,10 @@ func Run(opts Options) Outcome {
 
 	var rec metrics.Recorder
 	var warm atomic.Int64 // finished requests that were due during the warmup
-	out := Outcome{Start: time.Now()}
+	var commandStart atomic.Int64
+	commandStart.Store(math.MaxInt64)
+	var watched atomic.Int64 // requests sent since commandStart
+	opts.Logf = patient(opts.Logf)
 	if len(opts.Command) == 0 {
 		opts.Probe.Length = opts.Duration
 		opts.Logf("probing for %s at %g requests/s", opts.Duration, opts.Probe.RPS)
@@ -78,6 +90,7 @@ func Run(opts Options) Outcome {
 		opts.Logf("checking the service for %s at %g requests/s before the command", opts.Warmup, opts.Probe.RPS)
 	}
 	firstFailure, announced := announce(opts.Logf)
+	out := Outcome{Start: time.Now()} // after printing, which can take a while
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -88,6 +101,9 @@ func Run(opts Options) Outcome {
 			}
 			if res.Offset < opts.Warmup {
 				warm.Add(1)
+			}
+			if int64(res.Offset) >= commandStart.Load() && res.Class != probe.Dropped {
+				watched.Add(1)
 			}
 		})
 	}()
@@ -109,6 +125,7 @@ func Run(opts Options) Outcome {
 	} else {
 		out.Command = &Command{Name: filepath.Base(opts.Command[0])}
 		if wait(opts.Warmup) && waitForWarmup(&warm, opts, wait) && warmupOK(&rec, opts) {
+			commandStart.Store(int64(time.Since(out.Start)))
 			runCommand(&out, opts)
 			if out.Interrupted == nil && !out.Command.Failed() {
 				opts.Logf("command succeeded, probing for another %s", opts.Cooldown)
@@ -132,7 +149,34 @@ func Run(opts Options) Outcome {
 	out.Elapsed = time.Since(out.Start)
 	announced()
 	out.Summary = rec.Summarize()
+	if out.Command != nil {
+		out.Command.Watched = int(watched.Load())
+	}
 	return out
+}
+
+// patient prints in order, but waits for each line only for a while. A reader of
+// our output that is stuck must not keep signals from ending the run.
+func patient(logf func(string, ...any)) func(string, ...any) {
+	var mu sync.Mutex
+	last := make(chan struct{})
+	close(last)
+	return func(format string, args ...any) {
+		printed := make(chan struct{})
+		mu.Lock()
+		before := last
+		last = printed
+		mu.Unlock()
+		go func() {
+			defer close(printed)
+			<-before
+			logf(format, args...)
+		}()
+		select {
+		case <-printed:
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // announce returns a function that prints the first failure it is given, and one
@@ -192,6 +236,10 @@ func warmupOK(rec *metrics.Recorder, opts Options) bool {
 		opts.Logf("no request finished during the %s warmup, so the command was not run. %s", opts.Warmup, DeployAnyway)
 		return false
 	}
+	if s.ErrorRate() > opts.MaxErrorRate && s.OnlyDropped() {
+		opts.Logf("this machine could not send %d of %d requests, so the state of the service is unknown and the command was not run", s.Errors, s.Requests)
+		return false
+	}
 	if s.ErrorRate() > opts.MaxErrorRate {
 		top := s.Causes[0]
 		opts.Logf("the service is already failing before the deploy (%d of %d requests, mostly %s: %s), so the command was not run. %s",
@@ -208,6 +256,7 @@ func runCommand(out *Outcome, opts Options) {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.Stdin, opts.Stdout, opts.Stderr
 	// A background process that keeps the output open must not hang the run.
 	cmd.WaitDelay = 2 * time.Second
+	cmd.Env = append(os.Environ(), KillAfterEnv+"="+(opts.KillAfter*7/10).String())
 	group := newGroup(cmd)
 
 	c.StartAt = time.Since(out.Start)
@@ -221,25 +270,29 @@ func runCommand(out *Outcome, opts Options) {
 	go func() { exited <- cmd.Wait() }()
 
 	var err error
-	var kill <-chan time.Time
+	// Every signal goes on to the command, but only the first two set a deadline.
+	// Killing it at once would leave no time to stop what it started itself.
+	kill := time.NewTimer(time.Hour)
+	kill.Stop()
+	defer kill.Stop()
+	signals := 0
 	for waiting := true; waiting; {
 		select {
 		case err = <-exited:
 			waiting = false
 		case sig := <-opts.Signals:
-			if out.Interrupted != nil {
-				group.kill()
-				continue
-			}
-			out.Interrupted = sig
 			group.signal(sig) // before anything that could fail, such as output
-			opts.Logf("got %s, passed it to the command", sig)
-			t := time.NewTimer(opts.KillAfter)
-			defer t.Stop()
-			kill = t.C
-		case <-kill:
+			switch signals++; signals {
+			case 1:
+				out.Interrupted = sig
+				kill.Reset(opts.KillAfter)
+				opts.Logf("got %s, passed it to the command", sig)
+			case 2:
+				kill.Reset(opts.KillAfter / 5)
+			}
+		case <-kill.C:
 			group.kill()
-			opts.Logf("the command did not exit within %s, so it was killed", opts.KillAfter)
+			opts.Logf("the command did not exit in time, so it was killed")
 			c.KilledByTimeout = true
 		}
 	}

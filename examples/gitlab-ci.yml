@@ -7,7 +7,7 @@ deploy:
     # The cooldown is longer than terminationGracePeriodSeconds, see README.md.
     - >
       zdprobe run --url https://api.example.com/health
-      --cooldown 35s --max-p99 300ms --report-md zdprobe.md --report-json zdprobe.json --
+      --cooldown 35s --max-second-p99 1s --report-md zdprobe.md --report-json zdprobe.json --
       sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web --timeout=5m'
   artifacts:
     when: always

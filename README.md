@@ -42,7 +42,7 @@ command, and keeps probing for a while after it succeeds. The command can read s
 and ask for input on the terminal.
 
 ```
-zdprobe run --url https://example.com/health --max-p99 300ms -- ./deploy.sh
+zdprobe run --url https://example.com/health --max-second-p99 1s -- ./deploy.sh
 ```
 
 This works for anything that you can start from a command line, such as
@@ -61,7 +61,9 @@ zdprobe run --url https://api.example.com/health --cooldown 35s -- \
 `kubectl rollout status` reports success as soon as the new pods are ready. An old
 pod that ignores SIGTERM lives on until the grace period is over, and only then
 drops its connections. With a shorter cooldown, `zdprobe` has stopped looking by
-then. [CI shows this](test/k8s/stubborn.yaml) on every change.
+then. [CI shows this](test/k8s/stubborn.yaml) on every change. The report warns about
+a short cooldown only when it sees `kubectl` or `helm` in the command itself, not
+when a script calls them. No warning does not mean that the cooldown is long enough.
 
 **Or probe for a fixed time**, for example during a DNS or load balancer switch.
 
@@ -74,7 +76,8 @@ zdprobe run --url https://api.example.com/health --duration 90s
 command. Failures from before the repair still count, so expect exit code 1.
 
 **To watch two URLs**, put one run inside the other. The inner one reports a failure
-as exit code 1, which the outer one passes on as 3.
+as exit code 1, which the outer one passes on as 3, although the deploy itself
+worked. So do not deploy again on a 3 here before you have read both reports.
 
 ```
 zdprobe run --url https://example.com/ -- \
@@ -92,7 +95,7 @@ zdprobe run --url https://example.com/ -- \
       kubectl rollout status deploy/web --timeout=5m
     flags: |
       --cooldown=35s
-      --max-p99=300ms
+      --max-second-p99=1s
 ```
 
 There are full examples for [GitHub Actions](examples/github-actions.yml) and
@@ -153,10 +156,10 @@ even `curl` do notice this kind of outage. What `zdprobe` adds:
 | Code | Meaning |
 |---|---|
 | 0 | Every limit was met |
-| 1 | A limit was exceeded. If there was a deploy command, it succeeded and the new version is live. Do not deploy again because of this code: it repairs nothing, and can drop requests again |
+| 1 | A limit was exceeded. If there was a deploy command, it succeeded and the new version is live. Do not deploy again because of this code: it repairs nothing, and can drop requests again. Also when no request was sent from the start of the command on |
 | 2 | Wrong flags, or a report could not be written |
 | 3 | The deploy command failed, whether or not requests failed too. Its own exit code is in the report |
-| 4 | The service was failing before the deploy, so the command was not run. `--warmup 0` runs it anyway |
+| 4 | The service was failing before the deploy, so the command was not run. `--warmup 0` runs it anyway. Also when `zdprobe` could not send its requests, as the report then says |
 | 129, 130, 143 | Interrupted by SIGHUP, Ctrl-C or SIGTERM. Reports hold the partial results |
 
 `zdprobe` never rolls anything back.
@@ -199,7 +202,7 @@ stdout, and everything else goes to stderr. This is a shortened real one:
 | `pass` | 0 | Every limit was met. Read `hints` for what the run may have missed |
 | `fail` | 1 | A limit was exceeded |
 | `command_failed` | 3 | The deploy command failed, or could not be started |
-| `warmup_failed` | 4 | The service was failing already, so the command was not run |
+| `warmup_failed` | 4 | The service was failing already or could not be checked, so the command was not run |
 | `interrupted` | 129, 130, 143 | The run was cut short. Everything else is partial |
 
 - Times ending in `_s` are seconds since `started_at`. `end_s` of a window is exclusive.
@@ -238,7 +241,8 @@ connection when it ends. With the defaults, that is 20 requests per second and a
 
 - **A short stall passes unless you set a latency limit.** A request that takes 1.7
   seconds is slow, not failed, while `--timeout` is 2 seconds. Add
-  `--max-second-p99` to catch it. The report points out slow requests either way.
+  `--max-second-p99` to catch it. `--max-p99` covers the whole run, so a stall that
+  hits few requests stays below it. The report points out such a stall.
 - **What happens after the last request stays unseen.** See `--cooldown` above.
 - **Only the status code is checked.** An error page sent with status 200 passes.
 - **A bad address can hide behind a good one.** If the host name has several IP

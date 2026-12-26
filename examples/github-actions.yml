@@ -19,4 +19,4 @@ jobs:
           # Longer than terminationGracePeriodSeconds, see README.md.
           flags: |
             --cooldown=35s
-            --max-p99=300ms
+            --max-second-p99=1s
