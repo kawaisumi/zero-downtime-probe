@@ -4,7 +4,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -27,6 +26,7 @@ type Options struct {
 	Cooldown     time.Duration // probing after Command succeeds
 	MaxErrorRate float64       // limit for the warmup
 
+	Stdin          io.Reader // for Command
 	Stdout, Stderr io.Writer // for Command
 	Logf           func(format string, args ...any)
 	// Signals carries interrupts for this process.
@@ -90,7 +90,7 @@ func Run(opts Options) Outcome {
 		wait(opts.Duration)
 	} else {
 		out.Command = &Command{Name: filepath.Base(opts.Command[0])}
-		if wait(opts.Warmup) && warmupOK(&rec, opts) {
+		if wait(opts.Warmup) && waitForWarmup(&rec, opts, wait) && warmupOK(&rec, opts) {
 			runCommand(&out, opts)
 			if out.Interrupted == nil && !out.Command.Failed() {
 				opts.Logf("command succeeded, probing for another %s", opts.Cooldown)
@@ -100,14 +100,35 @@ func Run(opts Options) Outcome {
 	}
 
 	stop()
+	// Let slow requests finish, unless the user has pressed or presses Ctrl-C.
+	if out.Interrupted == nil {
+		select {
+		case <-done:
+		case out.Interrupted = <-opts.Signals:
+		}
+	}
 	if out.Interrupted != nil {
-		// Do not make the user wait for slow requests after Ctrl-C.
 		abort()
 	}
 	<-done
 	out.Elapsed = time.Since(out.Start)
 	out.Summary = rec.Summarize()
 	return out
+}
+
+// waitForWarmup waits for the requests that were due during the warmup, so that
+// ones that hang count too. It returns false when interrupted.
+func waitForWarmup(rec *metrics.Recorder, opts Options, wait func(time.Duration) bool) bool {
+	want := opts.Probe.DueBefore(opts.Warmup)
+	// Every request ends within the timeout, and the extra second is for a slow
+	// machine. warmupOK decides what the results mean.
+	deadline := time.Now().Add(opts.Probe.Timeout + time.Second)
+	for rec.CountBefore(opts.Warmup) < want && time.Now().Before(deadline) {
+		if !wait(10 * time.Millisecond) {
+			return false
+		}
+	}
+	return true
 }
 
 // warmupOK checks that the service is healthy before the deploy. Without it, a
@@ -134,10 +155,10 @@ func warmupOK(rec *metrics.Recorder, opts Options) bool {
 func runCommand(out *Outcome, opts Options) {
 	c := out.Command
 	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
-	cmd.Stdout, cmd.Stderr = opts.Stdout, opts.Stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.Stdin, opts.Stdout, opts.Stderr
 	// A background process that keeps the output open must not hang the run.
 	cmd.WaitDelay = 2 * time.Second
-	isolate(cmd)
+	group := newGroup(cmd)
 
 	c.StartAt = time.Since(out.Start)
 	if err := cmd.Start(); err != nil {
@@ -157,19 +178,19 @@ func runCommand(out *Outcome, opts Options) {
 			waiting = false
 		case sig := <-opts.Signals:
 			if out.Interrupted != nil {
-				killTree(cmd)
+				group.kill()
 				continue
 			}
 			out.Interrupted = sig
 			opts.Logf("got %s, passing it to the command", sig)
-			forward(cmd, sig)
+			group.signal(sig)
 			t := time.NewTimer(opts.KillAfter)
 			defer t.Stop()
 			kill = t.C
 		case <-kill:
 			opts.Logf("the command did not exit within %s, killing it", opts.KillAfter)
 			c.KilledByTimeout = true
-			killTree(cmd)
+			group.kill()
 		}
 	}
 	c.EndAt = time.Since(out.Start)
@@ -190,7 +211,8 @@ func ExitCodeFor(sig os.Signal) int {
 // LookPath checks that the command exists, so a typo fails before the warmup.
 func LookPath(name string) error {
 	if _, err := exec.LookPath(name); err != nil {
-		return fmt.Errorf("command: %w", err)
+		// The name could be a secret, as in "-- TOKEN=abc ./deploy.sh".
+		return errors.New("the program after -- was not found or cannot be run; to use shell syntax, write -- sh -c '...'")
 	}
 	return nil
 }

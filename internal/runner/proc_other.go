@@ -7,9 +7,11 @@ import (
 	"os/exec"
 )
 
+type group struct{ cmd *exec.Cmd }
+
+func newGroup(cmd *exec.Cmd) *group { return &group{cmd} }
+
 // On Windows, Ctrl-C reaches the whole console group without our help.
-func isolate(*exec.Cmd) {}
+func (g *group) signal(os.Signal) {}
 
-func forward(*exec.Cmd, os.Signal) {}
-
-func killTree(cmd *exec.Cmd) { _ = cmd.Process.Kill() }
+func (g *group) kill() { _ = g.cmd.Process.Kill() }

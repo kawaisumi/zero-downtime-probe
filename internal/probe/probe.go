@@ -3,7 +3,7 @@ package probe
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -43,7 +43,7 @@ func ParseStatusSet(s string) (StatusSet, error) {
 		}
 		code, err := strconv.Atoi(part)
 		if err != nil || code < 100 || code > 599 {
-			return nil, fmt.Errorf("%q is not a status code or a class such as 2xx", part)
+			return nil, errors.New("want status codes or classes, such as 2xx,304")
 		}
 		set = append(set, statusRange{code, code})
 	}
@@ -60,6 +60,20 @@ func (s StatusSet) Match(code int) bool {
 	return false
 }
 
+// offset is when request n is due.
+func (c Config) offset(n int) time.Duration {
+	return time.Duration(float64(n) * float64(time.Second) / c.RPS)
+}
+
+// DueBefore returns how many requests are due before d.
+func (c Config) DueBefore(d time.Duration) int {
+	n := 0
+	for c.offset(n) < d {
+		n++
+	}
+	return n
+}
+
 // Run sends requests until stop is done, then waits for those in flight.
 // Cancelling abort drops the requests in flight without recording them.
 // record may be called from many goroutines at once.
@@ -71,7 +85,6 @@ func Run(stop, abort context.Context, cfg Config, start time.Time, record func(R
 	// unless this machine itself falls behind. The rest is headroom for that.
 	limit := int(math.Ceil(cfg.RPS*cfg.Timeout.Seconds()*1.5)) + 10
 	slots := make(chan struct{}, limit)
-	interval := float64(time.Second) / cfg.RPS
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -81,7 +94,7 @@ func Run(stop, abort context.Context, cfg Config, start time.Time, record func(R
 
 	for n := 0; ; n++ {
 		// Times come from the start, not from the last tick, so delays do not add up.
-		offset := time.Duration(float64(n) * interval)
+		offset := cfg.offset(n)
 		due := start.Add(offset)
 		timer.Reset(time.Until(due))
 		select {

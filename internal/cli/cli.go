@@ -56,7 +56,7 @@ Exit codes:
   2  wrong flags, or a report could not be written
   3  COMMAND failed
   4  the service was failing before COMMAND, which was therefore not run
-  130 or 143  interrupted (Ctrl-C or SIGTERM); reports hold partial results
+  129, 130 or 143  interrupted (SIGHUP, Ctrl-C or SIGTERM); reports hold partial results
 
 Flags:
 `
@@ -83,7 +83,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		printUsage(stdout)
 		return ExitPass
 	default:
-		fmt.Fprintf(stderr, "zdprobe: unknown command %q. Run \"zdprobe help\" for usage.\n", args[0])
+		// Not echoed: it may be a URL with a password in it.
+		fmt.Fprint(stderr, "zdprobe: the first argument must be run, version or help. Run \"zdprobe help\" for usage.\n")
 		return ExitUsage
 	}
 
@@ -113,6 +114,10 @@ func run(cfg config, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 	defer js.Close()
+	if sameFile(md, js) {
+		fmt.Fprintln(stderr, "zdprobe: --report-md and --report-json must be different files")
+		return ExitUsage
+	}
 
 	// When a report goes to stdout, nothing else may.
 	human := stdout
@@ -121,14 +126,17 @@ func run(cfg config, stdout, stderr io.Writer) int {
 	}
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	if !signal.Ignored(syscall.SIGHUP) { // ignored under nohup, which must keep working
+		signal.Notify(signals, syscall.SIGHUP)
+	}
 	defer signal.Stop(signals)
 
-	cfg.opts.Stdout, cfg.opts.Stderr = human, stderr
+	cfg.opts.Stdin, cfg.opts.Stdout, cfg.opts.Stderr = os.Stdin, human, stderr
 	cfg.opts.Signals = signals
 	cfg.opts.Logf = func(format string, a ...any) { fmt.Fprintf(stderr, "zdprobe: "+format+"\n", a...) }
 	outcome := runner.Run(cfg.opts)
 
-	d := report.Data{Version: Version(), Config: cfg.opts.Probe, Outcome: outcome}
+	d := report.Data{Version: Version(), Config: cfg.opts.Probe, Outcome: outcome, LatencyLimited: cfg.limits.MaxP99 != nil || cfg.limits.MaxSecondP99 != nil}
 	switch cmd := outcome.Command; {
 	case outcome.Interrupted != nil:
 		d.Verdict, d.ExitCode = report.Interrupted, runner.ExitCodeFor(outcome.Interrupted)
@@ -178,7 +186,47 @@ func openReport(path string, stdout io.Writer) (io.WriteCloser, error) {
 	case "-":
 		return nopCloser{stdout}, nil
 	}
-	return os.Create(path)
+	f, err := os.Create(path)
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return nil, pathErr.Err // without the path, see flagError
+	}
+	return f, err
+}
+
+func sameFile(a, b io.Writer) bool {
+	fa, okA := a.(*os.File)
+	fb, okB := b.(*os.File)
+	if !okA || !okB {
+		return false
+	}
+	ia, errA := fa.Stat()
+	ib, errB := fb.Stat()
+	return errA == nil && errB == nil && ia.Mode().IsRegular() && os.SameFile(ia, ib)
+}
+
+// flagError rewrites an error of the flag package without the values it quotes.
+// A small typo can put a token or a password where another value belongs, and
+// CI logs are often public.
+func flagError(fs *flag.FlagSet, err error) error {
+	msg := err.Error()
+	known := func(name string) bool { return fs.Lookup(name) != nil }
+	if i := strings.LastIndex(msg, " for flag -"); i >= 0 {
+		if name, _, _ := strings.Cut(msg[i+len(" for flag -"):], ":"); known(name) {
+			hint := ""
+			if name == "header" {
+				hint = `; want "Name: value"`
+			}
+			return fmt.Errorf("invalid value for --%s%s", name, hint)
+		}
+	}
+	if name, ok := strings.CutPrefix(msg, "flag needs an argument: -"); ok && known(name) {
+		return fmt.Errorf("--%s needs a value", name)
+	}
+	if name, ok := strings.CutPrefix(msg, "flag provided but not defined: -"); ok && isToken(name) {
+		return fmt.Errorf("unknown flag --%s", name)
+	}
+	return errors.New("cannot read the flags; write each one as --name=value, with quotes around values that have spaces")
 }
 
 type headerFlag http.Header
@@ -268,13 +316,16 @@ func parse(args []string) (config, error) {
 	var raw rawFlags
 	fs := flags(&raw)
 	if err := fs.Parse(args); err != nil {
-		return cfg, err
+		if errors.Is(err, flag.ErrHelp) {
+			return cfg, err
+		}
+		return cfg, flagError(fs, err)
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	if fs.NArg() > 0 {
-		return cfg, fmt.Errorf("unexpected argument %q; put the deploy command after --", fs.Arg(0))
+		return cfg, fmt.Errorf("argument %d is not a flag; put the deploy command after --, and quotes around values that have spaces", len(args)-fs.NArg()+1)
 	}
 	if hasCommand && len(command) == 0 {
 		return cfg, errors.New("no command after --")
@@ -329,7 +380,7 @@ func parse(args []string) (config, error) {
 	}
 	mode := probe.Mode(raw.mode)
 	if !slices.Contains([]probe.Mode{probe.Keepalive, probe.Fresh, probe.Mixed}, mode) {
-		return cfg, fmt.Errorf("--connection-mode %q is not keepalive, fresh or mixed", raw.mode)
+		return cfg, errors.New("--connection-mode must be keepalive, fresh or mixed")
 	}
 	expect, err := probe.ParseStatusSet(raw.expect)
 	if err != nil {
@@ -380,7 +431,7 @@ func parsePercent(s string) (float64, error) {
 	num, ok := strings.CutSuffix(s, "%")
 	v, err := strconv.ParseFloat(num, 64)
 	if !ok || err != nil || math.IsNaN(v) || v < 0 || v > 100 {
-		return 0, fmt.Errorf("%q is not 0 or a percentage such as 0.1%%", s)
+		return 0, errors.New("want 0 or a percentage such as 0.1%")
 	}
 	return v / 100, nil
 }

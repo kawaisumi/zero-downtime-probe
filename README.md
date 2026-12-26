@@ -17,8 +17,8 @@ When it failed
      6 × TCP_DIAL_ERR (connection refused, fresh)
      2 × CONN_RESET_OR_EOF (reused connection dropped, then retried by net/http, keepalive)
      1 × TCP_DIAL_ERR (connection refused, keepalive)
-  2 of these were hidden: Go's HTTP client retried them on another connection
-  and got a normal response.
+  2 of these were hidden: Go's HTTP client retried them on another connection,
+  and the retry worked.
 ```
 
 These numbers come from [a real rolling update](test/k8s/abrupt.yaml) of three pods
@@ -38,7 +38,8 @@ It is one file with no dependencies.
 ## Use it
 
 **Wrap the deploy command.** `zdprobe` checks that the service is healthy, runs the
-command, and keeps probing for a while after it succeeds.
+command, and keeps probing for a while after it succeeds. The command can read stdin
+and ask for input on the terminal.
 
 ```
 zdprobe run --url https://api.example.com/health --max-p99 300ms -- ./deploy.sh
@@ -114,7 +115,7 @@ deploy check asks something else: did anyone notice?
 | 2 | Wrong flags, or a report could not be written |
 | 3 | The deploy command failed. Its own exit code is in the report |
 | 4 | The service was failing before the deploy, so the command was not run |
-| 130, 143 | Interrupted by Ctrl-C or SIGTERM. Reports hold the partial results |
+| 129, 130, 143 | Interrupted by SIGHUP, Ctrl-C or SIGTERM. Reports hold the partial results |
 
 ## Failure classes
 
@@ -127,12 +128,19 @@ deploy check asks something else: did anyone notice?
 | `ASSERTION_FAIL` | Any other status outside `--expect-status` |
 | `DNS_ERR`, `TLS_ERR` | The name lookup or the TLS handshake failed |
 | `PROTOCOL_ERR` | The reply was not valid HTTP |
-| `DROPPED` | `zdprobe` could not send a request in time, so the run has a blind spot |
+| `DROPPED` | `zdprobe` could not send a request, because its own machine ran out of sockets, ports or time. The run has a blind spot |
 
 Failures are listed under the second in which the request was due.
 
 ## Limitations
 
+- **A short stall passes unless you set a latency limit.** A request that takes 1.7
+  seconds is slow, not failed, while `--timeout` is 2 seconds. Add
+  `--max-second-p99` to catch it. The report points out slow requests either way.
+- **Only the status code is checked.** An error page sent with status 200 passes.
+- **A bad address can hide behind a good one.** If the host name has several IP
+  addresses, Go tries the next when one refuses, as browsers do. Probe each address
+  by itself if you need to know.
 - **Behind an ingress or L7 load balancer**, reused connections end at the balancer.
   A pod that drops connections then shows up as a 502, 503 or 504, not as a reset.
 - **`kubectl port-forward` does not work** for this. It is tied to one pod and breaks
@@ -149,7 +157,9 @@ Failures are listed under the second in which the request was due.
 
 Reports leave out URL queries, credentials, header values and command arguments, so
 that they are safe to paste into a pull request. They do include the host and path.
-The output of the deploy command itself is passed through unchanged. Probe only
+Text that the
+server sends never appears in them. The output of the deploy command itself is passed
+through unchanged. Probe only
 services that you are allowed to test.
 
 To report a vulnerability, use [a private advisory](https://github.com/kawaisumi/zero-downtime-probe/security/advisories/new).

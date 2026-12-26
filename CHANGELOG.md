@@ -9,4 +9,5 @@ First release.
 - Find dropped connections that Go's HTTP client hides by retrying.
 - Limits for error rate and P99, over the whole run and for the worst second.
 - Terminal, Markdown and JSON reports that say when each failure happened.
+- The deploy command keeps its stdin, its terminal and its signals.
 - GitHub Action and GitLab CI example.

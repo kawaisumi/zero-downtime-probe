@@ -6,13 +6,17 @@ permissions: {contents: read}
 jobs:
   release:
     runs-on: ubuntu-latest
-    permissions: {contents: write}
+    permissions: {contents: write, id-token: write, attestations: write}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with: {go-version: stable, cache: false}
       - run: go vet ./... && go test -race ./...
       - run: ./build-release.sh "${GITHUB_REF_NAME#v}"
+      # Proves where the files were built. GitHub offers it for public repos only.
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@8beda2b7ed98355c0e97c0a63bec38ae472e66c4 # v4
+        with: {subject-path: dist/*}
       # The release already exists when the tag was made on GitHub's release page.
       - run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||

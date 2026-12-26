@@ -19,7 +19,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           test -z "$(gofmt -l .)"
-          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   kubernetes:
     runs-on: ubuntu-latest

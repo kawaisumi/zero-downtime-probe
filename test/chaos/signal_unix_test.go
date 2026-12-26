@@ -74,3 +74,49 @@ func TestBackgroundChildDoesNotHangTheRun(t *testing.T) {
 		t.Error("output is missing")
 	}
 }
+
+// The run is over, but slow requests are still open.
+func TestInterruptWhileWaitingForLastRequests(t *testing.T) {
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	interruptAfter(t, 1500*time.Millisecond, syscall.SIGINT)
+	start := time.Now()
+	r := zdprobe(t, "--url", url, "--rps", "10", "--duration", "500ms", "--timeout", "10s")
+	r.requireExit(t, 130)
+	if time.Since(start) > 4*time.Second {
+		t.Error("the interrupt was ignored")
+	}
+}
+
+func TestHangupReachesTheCommand(t *testing.T) {
+	url := serve(t, ok)
+	log := filepath.Join(t.TempDir(), "log")
+	interruptAfter(t, time.Second, syscall.SIGHUP)
+	r := zdprobe(t, "--url", url, "--warmup", "200ms", "--", "sh", "-c", `trap 'echo caught > "$0"; exit 1' HUP; while :; do sleep 0.05; done`, log)
+	r.requireExit(t, 129)
+	if got, _ := os.ReadFile(log); string(got) != "caught\n" {
+		t.Errorf("command log = %q", got)
+	}
+}
+
+// A script piped in must run. When it did not, the deploy never happened and
+// the run still passed.
+func TestCommandReadsStdin(t *testing.T) {
+	url := serve(t, ok)
+	script := filepath.Join(t.TempDir(), "deploy.sh")
+	if err := os.WriteFile(script, []byte("echo deployed; exit 9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	old := os.Stdin
+	os.Stdin = f
+	defer func() { os.Stdin = old }()
+	r := zdprobe(t, "--url", url, "--warmup", "200ms", "--cooldown", "0", "--", "sh")
+	r.requireExit(t, 3)
+	if !strings.Contains(r.terminal, "deployed") {
+		t.Error("the script did not run")
+	}
+}

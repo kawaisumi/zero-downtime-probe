@@ -10,7 +10,7 @@ if a file has changed since.
 ```
 gofmt -l .                 # must print nothing
 go vet ./... && GOOS=windows go vet ./...
-go test -race ./...        # about 20 seconds
+go test -race ./...        # about 30 seconds
 ```
 
 If you touched `internal/probe`, `internal/runner` or `test/k8s`, also run
@@ -28,10 +28,17 @@ no test is not enough.
   reused connection breaks. `TestHiddenRetryIsCaught` guards this.
 - A chaos server that breaks every request proves little, because the retry
   fails too. Break one attempt and let the next succeed.
-- Classify errors by type or errno, not by words in the message. net/http wraps
-  malformed replies in "transport connection broken", which once made them look
-  like resets. `TestOtherClasses` guards this.
-- Text from the server is untrusted. It must not reach a report unescaped.
+- Classify errors by type or errno, never by words in the message. This went wrong
+  twice: malformed replies looked like resets, and a server could write request
+  secrets into public reports. Details must be fixed texts from `classify.go`.
+  `TestOtherClasses` and `TestServerTextNeverReachesReports` guard this. Add every
+  new kind of bad reply to the second one.
+- Do not echo flag values or arguments in errors. A typo can put a token there.
+  Add new flags to `TestUsageErrorsDoNotEchoValues`.
+- Every wait must end on a signal, and every read of a response must end on the
+  timeout. After a 101 the context has no effect.
+- Do not assume a minimum size for a request or a connection's traffic.
+- Try the command with stdin, with a terminal and without one. They differ.
 - URL queries, credentials, header values and command arguments must not reach
   any output. `TestSecretsStayOutOfReports` guards this.
 - Tests that send signals must not be parallel, since a signal reaches every run

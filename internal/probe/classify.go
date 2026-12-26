@@ -2,14 +2,13 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
-	"net/url"
 	"os"
-	"strings"
 	"syscall"
-	"unicode"
 )
 
 // Class says which layer a failed request broke at.
@@ -26,19 +25,22 @@ const (
 	AssertionFail Class = "ASSERTION_FAIL"
 	// ProtocolErr is a reply that is not valid HTTP.
 	ProtocolErr Class = "PROTOCOL_ERR"
-	// Dropped is a request that was due but never sent, because too many
-	// earlier requests were still in flight. The blame is on this machine, but
-	// the run has a blind spot, so it cannot count as a pass.
+	// Dropped is a request that was due but never sent, because this machine ran
+	// out of something. The service is not to blame, but the run has a blind
+	// spot, so it cannot count as a pass.
 	Dropped Class = "DROPPED"
 )
 
-// classifyError maps a transport error to a class and a short detail. The
-// detail leaves out addresses and URLs, so equal causes group together and
-// reports do not leak query strings.
+// classifyError maps a transport error to a class and a short detail.
+//
+// Details are fixed texts, never the message of an unknown error. Those quote
+// what the server sent, which can hold request secrets it echoed, links or
+// mentions, and all of that would end up in a public pull request.
 func classifyError(err error, connected, inTLSHandshake bool) (Class, string) {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		err = urlErr.Err
+	for _, local := range []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.EADDRNOTAVAIL, syscall.ENOBUFS} {
+		if errors.Is(err, local) {
+			return Dropped, "this machine ran out of sockets, ports or file descriptors"
+		}
 	}
 
 	var dnsErr *net.DNSError
@@ -52,9 +54,6 @@ func classifyError(err error, connected, inTLSHandshake bool) (Class, string) {
 		return DNSErr, "lookup failed"
 	}
 
-	var opErr *net.OpError
-	dialing := errors.As(err, &opErr) && opErr.Op == "dial"
-
 	if isTimeout(err) {
 		switch {
 		case inTLSHandshake:
@@ -64,16 +63,24 @@ func classifyError(err error, connected, inTLSHandshake bool) (Class, string) {
 		}
 		return Timeout, "no complete response in time"
 	}
-	if dialing {
-		return TCPDialErr, rootMessage(err)
+
+	disconnect, isDisconnect := disconnectDetail(err)
+	var opErr *net.OpError
+	switch {
+	case inTLSHandshake:
+		if isDisconnect {
+			return TLSErr, disconnect
+		}
+		return TLSErr, tlsDetail(err)
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			return TCPDialErr, errno.Error()
+		}
+		return TCPDialErr, "could not connect"
+	case isDisconnect:
+		return ConnReset, disconnect
 	}
-	if inTLSHandshake {
-		return TLSErr, rootMessage(err)
-	}
-	if isDisconnect(err) {
-		return ConnReset, rootMessage(err)
-	}
-	// The error text quotes the reply, which could hold anything, so leave it out.
 	return ProtocolErr, "not a valid HTTP response"
 }
 
@@ -85,47 +92,56 @@ func isTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func isDisconnect(err error) bool {
-	for _, target := range []error{io.EOF, io.ErrUnexpectedEOF, syscall.ECONNRESET, syscall.EPIPE, syscall.ECONNABORTED, net.ErrClosed} {
-		if errors.Is(err, target) {
-			return true
+// Windows reports these instead of ECONNABORTED and ECONNRESET.
+const (
+	wsaeConnAborted = syscall.Errno(10053)
+	wsaeConnReset   = syscall.Errno(10054)
+)
+
+func disconnectDetail(err error) (string, bool) {
+	for _, d := range []struct {
+		target error
+		detail string
+	}{
+		{io.ErrUnexpectedEOF, "unexpected EOF"},
+		{io.EOF, "EOF"},
+		{syscall.ECONNRESET, "connection reset by peer"},
+		{wsaeConnReset, "connection reset by peer"},
+		{syscall.EPIPE, "broken pipe"},
+		{syscall.ECONNABORTED, "connection aborted"},
+		{wsaeConnAborted, "connection aborted"},
+		{net.ErrClosed, "connection closed"},
+	} {
+		if errors.Is(err, d.target) {
+			return d.detail, true
 		}
 	}
-	// net/http keeps some of its errors private, and Windows uses its own codes.
-	msg := err.Error()
-	for _, s := range []string{"server closed idle connection", "forcibly closed", "connection was aborted"} {
-		if strings.Contains(msg, s) {
-			return true
-		}
+	// This net/http error is private. Compare the whole text: a server can put
+	// any words it likes inside other messages.
+	if err.Error() == "http: server closed idle connection" {
+		return "EOF", true
 	}
-	return false
+	return "", false
 }
 
-func rootMessage(err error) string {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errno.Error()
+func tlsDetail(err error) string {
+	var (
+		unknownCA x509.UnknownAuthorityError
+		hostname  x509.HostnameError
+		invalid   x509.CertificateInvalidError
+		notTLS    tls.RecordHeaderError
+	)
+	switch {
+	case errors.As(err, &unknownCA):
+		return "certificate signed by unknown authority"
+	case errors.As(err, &hostname):
+		return "certificate is for another host"
+	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		return "certificate expired or not yet valid"
+	case errors.As(err, &invalid):
+		return "certificate is not valid"
+	case errors.As(err, &notTLS):
+		return "the server does not speak TLS on this port"
 	}
-	for {
-		next := errors.Unwrap(err)
-		if next == nil {
-			return clean(err.Error())
-		}
-		err = next
-	}
-}
-
-// clean makes a message safe to print. Certificate names, for one, come from
-// the server, and must not be able to send escape codes to a terminal.
-func clean(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
-			return -1
-		}
-		return r
-	}, s)
-	if r := []rune(s); len(r) > 120 {
-		s = string(r[:120]) + "…"
-	}
-	return s
+	return "handshake failed"
 }

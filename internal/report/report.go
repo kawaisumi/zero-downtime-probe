@@ -36,6 +36,8 @@ type Data struct {
 	Checks   []gate.Check
 	Verdict  Verdict
 	ExitCode int
+	// LatencyLimited is set when any latency limit applies.
+	LatencyLimited bool
 }
 
 // target drops the parts of a URL that may hold secrets.
@@ -97,17 +99,32 @@ func (d Data) hints() []string {
 			}
 			add("TIMEOUT: requests hung. New pods may be marked ready before they can serve, or old ones may have gone without closing their connections.")
 		case probe.Dropped:
-			add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps or use a larger runner.")
+			add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps, raise its limits (ulimit -n), or use a larger runner.")
 		}
+	}
+	if s := d.Outcome.Summary; !d.LatencyLimited && s.Latency.Max >= slowNote {
+		add(fmt.Sprintf("The slowest request took %s, and no latency limit is set. Add --max-second-p99 to fail on short stalls.", gate.Millis(s.Latency.Max)))
 	}
 	return out
 }
 
+// slowNote is a delay that users notice. A stall shorter than --timeout is not a
+// failure, so without a latency limit it would pass in silence.
+const slowNote = 500 * time.Millisecond
+
+// hintTitle fits hints that explain failures, or those that only warn.
+func (d Data) hintTitle() string {
+	if d.Outcome.Summary.Errors > 0 {
+		return "Likely causes"
+	}
+	return "Worth a look"
+}
+
 func retryNote(s metrics.Summary) string {
-	if s.Retried == 0 {
+	if s.Hidden == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d of these were hidden: Go's HTTP client retried them on another connection and got a normal response. Clients that do not retry, and most POST requests, would have failed.", s.Retried)
+	return fmt.Sprintf("%d of these were hidden: Go's HTTP client retried them on another connection, and the retry worked. Clients that do not retry, and most POST requests, would have failed.", s.Hidden)
 }
 
 // span formats a window. Both ends are inclusive in, exclusive out: errors only
@@ -172,7 +189,7 @@ func Terminal(w io.Writer, d Data) error {
 		}
 	}
 	if hs := d.hints(); len(hs) > 0 {
-		b.WriteString("\nLikely causes\n")
+		fmt.Fprintf(&b, "\n%s\n", d.hintTitle())
 		for _, h := range hs {
 			fmt.Fprintf(&b, "  %s\n", h)
 		}
@@ -220,7 +237,7 @@ func Markdown(w io.Writer, d Data) error {
 		}
 	}
 	if hs := d.hints(); len(hs) > 0 {
-		b.WriteString("\n**Likely causes**\n\n")
+		fmt.Fprintf(&b, "\n**%s**\n\n", d.hintTitle())
 		for _, h := range hs {
 			fmt.Fprintf(&b, "- %s\n", h)
 		}
@@ -244,7 +261,7 @@ func modeName(m probe.Mode) string {
 }
 
 var mdEscaper = strings.NewReplacer(
-	"\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "`", "\\`", "*", "\\*",
+	"&", "&amp;", "\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "`", "\\`", "*", "\\*",
 	"_", "\\_", "[", "\\[", "]", "\\]", "@", "@\u200b", "#", "\\#", "\n", " ", "\r", " ")
 
 // md escapes text that a server, a URL or a command name can influence.
@@ -351,7 +368,7 @@ func JSON(w io.Writer, d Data) error {
 		Verdict: d.Verdict, ExitCode: d.ExitCode, Summary: d.headline(),
 		Target:    jsonTarget{d.Config.Method, target(d.Config.URL), d.Config.RPS, d.Config.Mode, d.Config.Connections, ms(d.Config.Timeout)},
 		StartedAt: o.Start.UTC(), DurationS: o.Elapsed.Seconds(),
-		Requests: s.Requests, Errors: s.Errors, ErrorRate: s.ErrorRate(), HiddenRetries: s.Retried,
+		Requests: s.Requests, Errors: s.Errors, ErrorRate: s.ErrorRate(), HiddenRetries: s.Hidden,
 		Limits: []jsonCheck{}, Causes: jsonCauses(s.Causes), Windows: []jsonWindow{}, Seconds: []jsonSecond{}, Hints: append([]string{}, d.hints()...),
 	}
 	if c := o.Command; c != nil {

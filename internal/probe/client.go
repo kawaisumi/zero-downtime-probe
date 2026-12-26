@@ -42,8 +42,9 @@ func newClient(cfg Config) *client {
 
 func newTransport(cfg Config, fresh bool) *http.Transport {
 	dialer := &net.Dialer{}
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.Insecure} //nolint:gosec // opt-in flag
 	// HTTP/1.1 only. HTTP/2 may lawfully replay requests after GOAWAY, which
-	// would need different rules from the ones in trace.hiddenDisconnect.
+	// would need different rules from the ones in trace.retriedAfterDisconnect.
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	return &http.Transport{
@@ -55,7 +56,30 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 			}
 			return &trackedConn{Conn: conn}, nil
 		},
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: cfg.Insecure}, //nolint:gosec // opt-in flag
+		// TLS is set up here so that trackedConn sits on top of it. Below it, the
+		// close_notify alert of a discarded connection would look like a request.
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			conf := tlsConfig.Clone()
+			conf.ServerName, _, _ = net.SplitHostPort(addr)
+			conn := tls.Client(raw, conf)
+			hooks := httptrace.ContextClientTrace(ctx)
+			if hooks != nil {
+				hooks.TLSHandshakeStart()
+			}
+			err = conn.HandshakeContext(ctx)
+			if hooks != nil {
+				hooks.TLSHandshakeDone(conn.ConnectionState(), err)
+			}
+			if err != nil {
+				raw.Close()
+				return nil, err
+			}
+			return &trackedConn{Conn: conn}, nil
+		},
 		Protocols:           protocols,
 		DisableKeepAlives:   fresh,
 		DisableCompression:  true,
@@ -107,14 +131,19 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 	resp, err := c.transport(mode).RoundTrip(req)
 	if err == nil {
 		res.Status = resp.StatusCode
-		// Read the whole body: a pod killed mid-response breaks here.
-		_, err = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			// Read the whole body: a pod killed mid-response breaks here. After
+			// a 101 there is no body, only a raw connection that never ends and
+			// that ignores the context.
+			_, err = io.Copy(io.Discard, resp.Body)
+		}
 		resp.Body.Close()
 	}
 
 	// This check comes first, because after a hidden retry err is usually nil.
-	if tr.hiddenDisconnect() {
-		res.Class, res.Detail, res.Retried = ConnReset, "reused connection dropped, then retried by net/http", true
+	if tr.retriedAfterDisconnect() {
+		res.Class, res.Detail = ConnReset, "reused connection dropped, then retried by net/http"
+		res.Hidden = err == nil && c.cfg.Expect.Match(res.Status)
 		return res
 	}
 	if err != nil {
@@ -132,7 +161,7 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 	return res
 }
 
-// trackedConn counts the bytes handed to the kernel.
+// trackedConn counts the bytes that net/http managed to send.
 type trackedConn struct {
 	net.Conn
 	written atomic.Int64
@@ -160,21 +189,13 @@ type attempt struct {
 func (t *trace) hooks() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			conn := info.Conn
-			if tc, ok := conn.(*tls.Conn); ok {
-				conn = tc.NetConn()
-			}
-			tracked, _ := conn.(*trackedConn)
+			conn := info.Conn.(*trackedConn) // both dial functions return this type
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			if n := len(t.attempts); n > 0 && t.attempts[n-1].conn != nil {
+			if n := len(t.attempts); n > 0 {
 				t.attempts[n-1].end = t.attempts[n-1].conn.written.Load()
 			}
-			a := attempt{conn: tracked}
-			if tracked != nil {
-				a.start = tracked.written.Load()
-			}
-			t.attempts = append(t.attempts, a)
+			t.attempts = append(t.attempts, attempt{conn: conn, start: conn.written.Load()})
 		},
 		TLSHandshakeStart: func() { t.setTLS(true) },
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
@@ -203,21 +224,16 @@ func (t *trace) inTLS() bool {
 	return t.tls
 }
 
-// minRequestBytes separates a sent request from a TLS close_notify alert, which
-// is all that is written when a dead connection is discarded before use. Every
-// request sent here is longer than this, and is flushed in one write.
-const minRequestBytes = 64
-
-// hiddenDisconnect reports whether an earlier attempt was sent on a connection
+// retriedAfterDisconnect reports whether an earlier attempt was sent on a connection
 // that then broke. When a reused connection fails, net/http silently resends
 // idempotent requests on another one, and the caller sees a success. Clients
 // that do not retry, and every POST, would have failed. An attempt whose
 // request never left this machine is safe to resend, so it does not count.
-func (t *trace) hiddenDisconnect() bool {
+func (t *trace) retriedAfterDisconnect() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for i := 0; i < len(t.attempts)-1; i++ {
-		if a := t.attempts[i]; a.conn == nil || a.end-a.start >= minRequestBytes {
+		if a := t.attempts[i]; a.end > a.start {
 			return true
 		}
 	}
@@ -235,8 +251,9 @@ type Result struct {
 	Status  int
 	Class   Class
 	Detail  string
-	// Retried is set when net/http hid the failure behind a second attempt.
-	Retried bool
+	// Hidden is set when net/http covered up the failure with a second attempt
+	// that succeeded.
+	Hidden bool
 }
 
 // HasLatency reports whether Latency describes the service. A refused or reset

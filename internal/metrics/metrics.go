@@ -23,6 +23,19 @@ func (r *Recorder) Add(res probe.Result) {
 	r.mu.Unlock()
 }
 
+// CountBefore returns how many recorded requests were due before offset.
+func (r *Recorder) CountBefore(offset time.Duration) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, res := range r.results {
+		if res.Offset < offset {
+			n++
+		}
+	}
+	return n
+}
+
 // Summarize computes statistics for everything recorded so far.
 func (r *Recorder) Summarize() Summary {
 	r.mu.Lock()
@@ -35,7 +48,7 @@ func (r *Recorder) Summarize() Summary {
 type Summary struct {
 	Requests int
 	Errors   int
-	Retried  int // errors that net/http hid behind a retry
+	Hidden   int // errors that net/http covered up with a retry
 	Latency  Latency
 	Causes   []Cause // most frequent first
 	Modes    []ModeStats
@@ -103,8 +116,8 @@ func summarize(results []probe.Result) Summary {
 		if r.Class != probe.OK {
 			s.Errors++
 		}
-		if r.Retried {
-			s.Retried++
+		if r.Hidden {
+			s.Hidden++
 		}
 		byMode[r.Mode] = append(byMode[r.Mode], r)
 		sec := int(r.Offset / time.Second)
