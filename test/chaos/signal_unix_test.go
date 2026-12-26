@@ -1,0 +1,76 @@
+//go:build unix
+
+package chaos
+
+import (
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// Tests in this file must not be parallel: a signal reaches every run in the
+// process. Go runs the parallel tests only after these have finished.
+
+func interruptAfter(t *testing.T, d time.Duration, sig syscall.Signal) {
+	timer := time.AfterFunc(d, func() { syscall.Kill(os.Getpid(), sig) })
+	t.Cleanup(func() { timer.Stop() })
+}
+
+func TestInterruptWritesPartialReport(t *testing.T) {
+	url := serve(t, ok)
+	interruptAfter(t, time.Second, syscall.SIGINT)
+	start := time.Now()
+	r := zdprobe(t, "--url", url, "--rps", "50", "--duration", "30s")
+	r.requireExit(t, 130)
+	if time.Since(start) > 3*time.Second {
+		t.Error("the interrupt was slow")
+	}
+	if r.Verdict != "interrupted" || r.Requests < 40 {
+		t.Errorf("verdict %s with %d requests, want a partial report", r.Verdict, r.Requests)
+	}
+}
+
+// The command must get the signal exactly once, along with its children, and
+// must get time to clean up.
+func TestInterruptReachesTheCommandOnce(t *testing.T) {
+	url := serve(t, ok)
+	log := filepath.Join(t.TempDir(), "log")
+	script := `trap 'echo caught >> "$0"; sleep 0.3; echo cleaned >> "$0"; exit 0' TERM; while :; do sleep 0.05; done`
+	interruptAfter(t, time.Second, syscall.SIGTERM)
+	r := zdprobe(t, "--url", url, "--rps", "50", "--warmup", "200ms", "--", "sh", "-c", script, log)
+	r.requireExit(t, 143)
+	got, _ := os.ReadFile(log)
+	if string(got) != "caught\ncleaned\n" {
+		t.Errorf("command log = %q", got)
+	}
+}
+
+func TestSecondInterruptKillsTheCommand(t *testing.T) {
+	url := serve(t, ok)
+	interruptAfter(t, 800*time.Millisecond, syscall.SIGINT)
+	interruptAfter(t, 1200*time.Millisecond, syscall.SIGINT)
+	start := time.Now()
+	r := zdprobe(t, "--url", url, "--warmup", "200ms", "--", "sh", "-c", `trap "" INT; sleep 20; sleep 20`)
+	r.requireExit(t, 130)
+	if time.Since(start) > 5*time.Second {
+		t.Error("the command was not killed")
+	}
+}
+
+// A daemon that a deploy script leaves behind keeps its output open.
+func TestBackgroundChildDoesNotHangTheRun(t *testing.T) {
+	url := serve(t, http.HandlerFunc(ok))
+	start := time.Now()
+	r := zdprobe(t, "--url", url, "--warmup", "200ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 15 & echo started")
+	r.requireExit(t, 0)
+	if time.Since(start) > 6*time.Second {
+		t.Error("the run waited for the background child")
+	}
+	if !strings.Contains(r.terminal, "started") {
+		t.Error("output is missing")
+	}
+}

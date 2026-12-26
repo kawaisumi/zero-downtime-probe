@@ -1,0 +1,20 @@
+# Deploys to Kubernetes and fails the job if users would have seen errors.
+name: Deploy
+on:
+  push: {branches: [main]}
+permissions: {contents: read}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Set up kubectl access to your cluster here.
+      - uses: kawaisumi/zero-downtime-probe@v0.1.0
+        with:
+          url: https://api.example.com/health
+          command: |
+            kubectl apply -f k8s/
+            kubectl rollout status deploy/web --timeout=5m
+          flags: |
+            --max-p99=300ms

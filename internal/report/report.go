@@ -1,0 +1,383 @@
+// Package report renders a run for terminals, pull requests and programs.
+package report
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"slices"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/kawaisumi/zero-downtime-probe/internal/gate"
+	"github.com/kawaisumi/zero-downtime-probe/internal/metrics"
+	"github.com/kawaisumi/zero-downtime-probe/internal/probe"
+	"github.com/kawaisumi/zero-downtime-probe/internal/runner"
+)
+
+// Verdict is the one-word result.
+type Verdict string
+
+const (
+	Pass          Verdict = "pass"
+	Fail          Verdict = "fail"
+	CommandFailed Verdict = "command_failed"
+	WarmupFailed  Verdict = "warmup_failed"
+	Interrupted   Verdict = "interrupted"
+)
+
+// Data is everything a report shows.
+type Data struct {
+	Version  string
+	Config   probe.Config
+	Outcome  runner.Outcome
+	Checks   []gate.Check
+	Verdict  Verdict
+	ExitCode int
+}
+
+// target drops the parts of a URL that may hold secrets.
+func target(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(invalid URL)"
+	}
+	clean := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+	return clean.String()
+}
+
+func (d Data) headline() string {
+	s := d.Outcome.Summary
+	switch d.Verdict {
+	case Pass:
+		if s.Errors == 0 {
+			return fmt.Sprintf("PASS: no failed requests out of %d", s.Requests)
+		}
+		return fmt.Sprintf("PASS: %d of %d requests failed, within the limits", s.Errors, s.Requests)
+	case WarmupFailed:
+		return "DEPLOY NOT RUN: the service was already failing before the deploy"
+	case CommandFailed:
+		if d.Outcome.Command.StartError != "" {
+			return "COMMAND FAILED: it could not be started"
+		}
+		return fmt.Sprintf("COMMAND FAILED: %s exited with code %d", d.Outcome.Command.Name, d.Outcome.Command.ExitCode)
+	case Interrupted:
+		return fmt.Sprintf("INTERRUPTED: partial results, %d of %d requests failed", s.Errors, s.Requests)
+	}
+	if s.Errors == 0 {
+		return "FAIL: a limit was exceeded"
+	}
+	return fmt.Sprintf("FAIL: %d of %d requests failed", s.Errors, s.Requests)
+}
+
+// hints gives the usual reason for each kind of failure that occurred.
+func (d Data) hints() []string {
+	var out []string
+	add := func(s string) {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	for _, c := range d.Outcome.Summary.Causes {
+		switch c.Class {
+		case probe.ConnReset:
+			add("CONN_RESET_OR_EOF: the server closed connections that still had requests on them. Finish open requests on SIGTERM, and add a preStop sleep so that traffic moves away first.")
+		case probe.TCPDialErr:
+			add("TCP_DIAL_ERR: traffic reached an address where nothing was listening. Check the readiness probe, and add a preStop sleep so that endpoints update before the process exits.")
+		case probe.HTTP5xx:
+			if c.Detail == "HTTP 502" || c.Detail == "HTTP 503" || c.Detail == "HTTP 504" {
+				add(strings.TrimPrefix(c.Detail, "HTTP ") + ": a load balancer or ingress usually sends this when it has no healthy backend, or when a backend dropped its connection.")
+			}
+		case probe.Timeout:
+			if c.Detail == "while connecting" {
+				add("TIMEOUT while connecting: traffic went to an address that no longer exists, such as a deleted pod. Add a preStop sleep so that endpoints update before the pod goes away.")
+				continue
+			}
+			add("TIMEOUT: requests hung. New pods may be marked ready before they can serve, or old ones may have gone without closing their connections.")
+		case probe.Dropped:
+			add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps or use a larger runner.")
+		}
+	}
+	return out
+}
+
+func retryNote(s metrics.Summary) string {
+	if s.Retried == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of these were hidden: Go's HTTP client retried them on another connection and got a normal response. Clients that do not retry, and most POST requests, would have failed.", s.Retried)
+}
+
+// span formats a window. Both ends are inclusive in, exclusive out: errors only
+// in second 34 read as 34s–35s.
+func (d Data) span(w metrics.Window) (offsets, clock string) {
+	from := d.Outcome.Start.Add(time.Duration(w.From) * time.Second)
+	to := d.Outcome.Start.Add(time.Duration(w.To+1) * time.Second)
+	return fmt.Sprintf("%ds–%ds", w.From, w.To+1), from.Format("15:04:05") + "–" + to.Format("15:04:05 MST")
+}
+
+func causeList(causes []metrics.Cause) string {
+	var parts []string
+	for _, c := range causes {
+		parts = append(parts, fmt.Sprintf("%d × %s (%s, %s)", c.Count, c.Class, c.Detail, c.Mode))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (d Data) phases() string {
+	c := d.Outcome.Command
+	if c == nil || !c.Started {
+		return ""
+	}
+	return fmt.Sprintf("%s ran from %.1fs to %.1fs", c.Name, c.StartAt.Seconds(), c.EndAt.Seconds())
+}
+
+// Terminal writes the summary for people at a terminal or reading a CI log.
+func Terminal(w io.Writer, d Data) error {
+	s := d.Outcome.Summary
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n%s\n\n", d.headline())
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(tw, "  Target\t%s %s\n", d.Config.Method, target(d.Config.URL))
+	fmt.Fprintf(tw, "  Probed\t%.1fs at %g requests/s\n", d.Outcome.Elapsed.Seconds(), d.Config.RPS)
+	if p := d.phases(); p != "" {
+		fmt.Fprintf(tw, "  Command\t%s\n", p)
+	}
+	if s.Latency.Samples > 0 {
+		fmt.Fprintf(tw, "  Latency\tP50 %s, P95 %s, P99 %s, max %s\n", gate.Millis(s.Latency.P50), gate.Millis(s.Latency.P95), gate.Millis(s.Latency.P99), gate.Millis(s.Latency.Max))
+	}
+	for _, m := range s.Modes {
+		fmt.Fprintf(tw, "  %s\t%d requests, %d failed\n", modeName(m.Mode), m.Requests, m.Errors)
+	}
+	tw.Flush()
+
+	if len(d.Checks) > 0 {
+		b.WriteString("\nLimits\n")
+		tw = tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		for _, c := range d.Checks {
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t(limit %s)\n", passWord(c.Pass), c.Name, c.Actual, c.Limit)
+		}
+		tw.Flush()
+	}
+	if len(s.Windows) > 0 {
+		b.WriteString("\nWhen it failed\n")
+		for _, win := range s.Windows {
+			offsets, clock := d.span(win)
+			fmt.Fprintf(&b, "  %s (%s)  %s\n", offsets, clock, causeList(win.Causes))
+		}
+		if n := retryNote(s); n != "" {
+			fmt.Fprintf(&b, "  %s\n", n)
+		}
+	}
+	if hs := d.hints(); len(hs) > 0 {
+		b.WriteString("\nLikely causes\n")
+		for _, h := range hs {
+			fmt.Fprintf(&b, "  %s\n", h)
+		}
+	}
+	b.WriteString("\n")
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// Markdown writes a report to paste into a pull or merge request.
+func Markdown(w io.Writer, d Data) error {
+	s := d.Outcome.Summary
+	var b strings.Builder
+	fmt.Fprintf(&b, "### Zero-downtime check: %s\n\n", md(d.headline()))
+	fmt.Fprintf(&b, "Target %s, probed for %.1fs at %g requests/s.", code(d.Config.Method+" "+target(d.Config.URL)), d.Outcome.Elapsed.Seconds(), d.Config.RPS)
+	if p := d.phases(); p != "" {
+		fmt.Fprintf(&b, " %s.", md(p))
+	}
+	b.WriteString("\n")
+
+	if len(d.Checks) > 0 {
+		b.WriteString("\n| Limit | Allowed | Measured | Result |\n|---|---|---|---|\n")
+		for _, c := range d.Checks {
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", c.Name, c.Limit, md(c.Actual), passWord(c.Pass))
+		}
+	}
+	if len(s.Modes) > 0 {
+		b.WriteString("\n| Connections | Requests | Failed | P99 |\n|---|---|---|---|\n")
+		for _, m := range s.Modes {
+			fmt.Fprintf(&b, "| %s | %d | %d | %s |\n", modeName(m.Mode), m.Requests, m.Errors, gate.Millis(m.P99))
+		}
+	}
+	if len(s.Windows) > 0 {
+		b.WriteString("\n**When it failed**\n\n| Seconds | Clock | Failures |\n|---|---|---|\n")
+		for _, win := range s.Windows {
+			offsets, clock := d.span(win)
+			var parts []string
+			for _, c := range win.Causes {
+				parts = append(parts, fmt.Sprintf("%d × %s %s, %s", c.Count, code(string(c.Class)), md(c.Detail), c.Mode))
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s |\n", offsets, clock, strings.Join(parts, "<br>"))
+		}
+		if n := retryNote(s); n != "" {
+			fmt.Fprintf(&b, "\n%s\n", n)
+		}
+	}
+	if hs := d.hints(); len(hs) > 0 {
+		b.WriteString("\n**Likely causes**\n\n")
+		for _, h := range hs {
+			fmt.Fprintf(&b, "- %s\n", h)
+		}
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func passWord(ok bool) string {
+	if ok {
+		return "pass"
+	}
+	return "FAIL"
+}
+
+func modeName(m probe.Mode) string {
+	if m == probe.Fresh {
+		return "New connection each time"
+	}
+	return "Reused connections"
+}
+
+var mdEscaper = strings.NewReplacer(
+	"\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "`", "\\`", "*", "\\*",
+	"_", "\\_", "[", "\\[", "]", "\\]", "@", "@\u200b", "#", "\\#", "\n", " ", "\r", " ")
+
+// md escapes text that a server, a URL or a command name can influence.
+func md(s string) string { return mdEscaper.Replace(s) }
+
+func code(s string) string {
+	return "`" + strings.NewReplacer("`", "'", "|", "\\|", "\n", " ", "\r", " ").Replace(s) + "`"
+}
+
+// The JSON types are a public interface. Add fields freely, but raise
+// schema_version before renaming, removing or changing one.
+type jsonReport struct {
+	SchemaVersion int          `json:"schema_version"`
+	Tool          string       `json:"tool"`
+	Version       string       `json:"version"`
+	Verdict       Verdict      `json:"verdict"`
+	ExitCode      int          `json:"exit_code"`
+	Summary       string       `json:"summary"`
+	Target        jsonTarget   `json:"target"`
+	StartedAt     time.Time    `json:"started_at"`
+	DurationS     float64      `json:"duration_s"`
+	Command       *jsonCommand `json:"command"`
+	Requests      int          `json:"requests"`
+	Errors        int          `json:"errors"`
+	ErrorRate     float64      `json:"error_rate"`
+	HiddenRetries int          `json:"hidden_retries"`
+	LatencyMS     *jsonLatency `json:"latency_ms"`
+	Limits        []jsonCheck  `json:"limits"`
+	Causes        []jsonCause  `json:"causes"`
+	Windows       []jsonWindow `json:"error_windows"`
+	Seconds       []jsonSecond `json:"seconds"`
+	Hints         []string     `json:"hints"`
+}
+
+type jsonTarget struct {
+	Method      string     `json:"method"`
+	URL         string     `json:"url"`
+	RPS         float64    `json:"rps"`
+	Mode        probe.Mode `json:"connection_mode"`
+	Connections int        `json:"connections"`
+	TimeoutMS   float64    `json:"timeout_ms"`
+}
+
+type jsonCommand struct {
+	Name     string  `json:"name"`
+	Started  bool    `json:"started"`
+	StartS   float64 `json:"start_s"`
+	EndS     float64 `json:"end_s"`
+	ExitCode *int    `json:"exit_code"`
+}
+
+type jsonLatency struct {
+	P50 float64 `json:"p50"`
+	P95 float64 `json:"p95"`
+	P99 float64 `json:"p99"`
+	Max float64 `json:"max"`
+}
+
+type jsonCheck struct {
+	Name   string `json:"name"`
+	Limit  string `json:"limit"`
+	Actual string `json:"actual"`
+	Pass   bool   `json:"pass"`
+}
+
+type jsonCause struct {
+	Class  probe.Class `json:"class"`
+	Detail string      `json:"detail"`
+	Mode   probe.Mode  `json:"connection_mode"`
+	Count  int         `json:"count"`
+}
+
+type jsonWindow struct {
+	StartS int         `json:"start_s"`
+	EndS   int         `json:"end_s"` // exclusive
+	From   time.Time   `json:"from"`
+	To     time.Time   `json:"to"`
+	Errors int         `json:"errors"`
+	Causes []jsonCause `json:"causes"`
+}
+
+type jsonSecond struct {
+	S        int     `json:"s"`
+	Requests int     `json:"requests"`
+	Errors   int     `json:"errors"`
+	P99MS    float64 `json:"p99_ms"`
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func jsonCauses(causes []metrics.Cause) []jsonCause {
+	out := []jsonCause{}
+	for _, c := range causes {
+		out = append(out, jsonCause{c.Class, c.Detail, c.Mode, c.Count})
+	}
+	return out
+}
+
+// JSON writes the full result for programs.
+func JSON(w io.Writer, d Data) error {
+	s, o := d.Outcome.Summary, d.Outcome
+	r := jsonReport{
+		SchemaVersion: 1, Tool: "zdprobe", Version: d.Version,
+		Verdict: d.Verdict, ExitCode: d.ExitCode, Summary: d.headline(),
+		Target:    jsonTarget{d.Config.Method, target(d.Config.URL), d.Config.RPS, d.Config.Mode, d.Config.Connections, ms(d.Config.Timeout)},
+		StartedAt: o.Start.UTC(), DurationS: o.Elapsed.Seconds(),
+		Requests: s.Requests, Errors: s.Errors, ErrorRate: s.ErrorRate(), HiddenRetries: s.Retried,
+		Limits: []jsonCheck{}, Causes: jsonCauses(s.Causes), Windows: []jsonWindow{}, Seconds: []jsonSecond{}, Hints: append([]string{}, d.hints()...),
+	}
+	if c := o.Command; c != nil {
+		r.Command = &jsonCommand{Name: c.Name, Started: c.Started, StartS: c.StartAt.Seconds(), EndS: c.EndAt.Seconds()}
+		if c.Started {
+			r.Command.ExitCode = &c.ExitCode
+		}
+	}
+	if s.Latency.Samples > 0 {
+		r.LatencyMS = &jsonLatency{ms(s.Latency.P50), ms(s.Latency.P95), ms(s.Latency.P99), ms(s.Latency.Max)}
+	}
+	for _, c := range d.Checks {
+		r.Limits = append(r.Limits, jsonCheck(c))
+	}
+	for _, win := range s.Windows {
+		r.Windows = append(r.Windows, jsonWindow{
+			win.From, win.To + 1,
+			o.Start.Add(time.Duration(win.From) * time.Second).UTC(), o.Start.Add(time.Duration(win.To+1) * time.Second).UTC(),
+			win.Errors, jsonCauses(win.Causes),
+		})
+	}
+	for _, sec := range s.Seconds {
+		r.Seconds = append(r.Seconds, jsonSecond{sec.Index, sec.Requests, sec.Errors, ms(sec.P99)})
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(r)
+}

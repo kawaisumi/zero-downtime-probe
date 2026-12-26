@@ -1,0 +1,62 @@
+name: Zero-downtime probe
+description: Probe your service while it deploys, and fail the job if any request is dropped, refused or slow
+branding: {icon: activity, color: green}
+
+inputs:
+  url:
+    description: URL to probe
+    required: true
+  command:
+    description: Bash script that deploys. Leave it empty to probe for a fixed time.
+    default: ""
+  flags:
+    description: More zdprobe flags, one per line, such as --max-p99=300ms
+    default: ""
+
+outputs:
+  report-json:
+    description: Path of the JSON report
+    value: ${{ steps.run.outputs.report-json }}
+  report-md:
+    description: Path of the Markdown report
+    value: ${{ steps.run.outputs.report-md }}
+
+runs:
+  using: composite
+  steps:
+    # Built from this checkout, so pinning the action to a commit pins the code
+    # that runs. GitHub's own runners come with Go.
+    - name: Build zdprobe
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        OUT: ${{ runner.temp }}/zdprobe-action
+      run: |
+        command -v go >/dev/null || { echo "::error::Go is missing. Add actions/setup-go before this step."; exit 1; }
+        mkdir -p "$OUT"
+        cd "$ACTION_PATH"
+        CGO_ENABLED=0 go build -trimpath -o "$OUT/" ./cmd/zdprobe
+    # Inputs go through the environment. Pasting them into the script would let
+    # their content run as code.
+    - name: Run zdprobe
+      id: run
+      shell: bash
+      env:
+        OUT: ${{ runner.temp }}/zdprobe-action
+        ZD_URL: ${{ inputs.url }}
+        ZD_COMMAND: ${{ inputs.command }}
+        ZD_FLAGS: ${{ inputs.flags }}
+      run: |
+        dir=$(mktemp -d "$OUT/run.XXXXXX")
+        echo "report-json=$dir/report.json" >> "$GITHUB_OUTPUT"
+        echo "report-md=$dir/report.md" >> "$GITHUB_OUTPUT"
+        args=()
+        while IFS= read -r line; do
+          if [ -n "$line" ]; then args+=("$line"); fi
+        done <<< "$ZD_FLAGS"
+        args+=("--url=$ZD_URL" "--report-json=$dir/report.json" "--report-md=$dir/report.md")
+        if [ -n "$ZD_COMMAND" ]; then args+=(-- bash -eo pipefail -c "$ZD_COMMAND"); fi
+        code=0
+        "$OUT/zdprobe" run "${args[@]}" || code=$?
+        if [ -s "$dir/report.md" ]; then cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"; fi
+        exit "$code"

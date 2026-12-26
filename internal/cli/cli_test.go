@@ -1,0 +1,76 @@
+package cli
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBadUsageExitsWith2(t *testing.T) {
+	u := "http://127.0.0.1:1"
+	cases := map[string][]string{
+		"no arguments":          {},
+		"unknown command":       {"probe"},
+		"no url":                {"run"},
+		"relative url":          {"run", "--url", "example.com"},
+		"other scheme":          {"run", "--url", "ftp://example.com"},
+		"unknown flag":          {"run", "--url", u, "--nope"},
+		"zero rps":              {"run", "--url", u, "--rps", "0"},
+		"NaN rps":               {"run", "--url", u, "--rps", "NaN"},
+		"too many rps":          {"run", "--url", u, "--rps", "5000"},
+		"bad mode":              {"run", "--url", u, "--connection-mode", "warm"},
+		"bad status":            {"run", "--url", u, "--expect-status", "6xx"},
+		"ambiguous error rate":  {"run", "--url", u, "--max-error-rate", "1"},
+		"NaN error rate":        {"run", "--url", u, "--max-error-rate", "NaN%"},
+		"zero p99":              {"run", "--url", u, "--max-p99", "0"},
+		"bad header":            {"run", "--url", u, "--header", "novalue"},
+		"header injection":      {"run", "--url", u, "--header", "A: b\r\nC: d"},
+		"bad method":            {"run", "--url", u, "--method", "GET /"},
+		"command without --":    {"run", "--url", u, "kubectl"},
+		"empty command":         {"run", "--url", u, "--"},
+		"missing program":       {"run", "--url", u, "--", "no-such-program-zz"},
+		"duration with command": {"run", "--url", u, "--duration", "5s", "--", "go"},
+		"warmup alone":          {"run", "--url", u, "--warmup", "5s"},
+		"unwritable report":     {"run", "--url", u, "--report-md", "/no/such/dir/r.md"},
+		"two reports to stdout": {"run", "--url", u, "--report-md", "-", "--report-json", "-"},
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := Main(args, &stdout, &stderr); code != ExitUsage {
+				t.Errorf("exit code = %d, want %d", code, ExitUsage)
+			}
+			if stderr.Len() == 0 || stdout.Len() != 0 {
+				t.Errorf("want a message on stderr only, got stdout %q", stdout.String())
+			}
+		})
+	}
+}
+
+func TestParsePercent(t *testing.T) {
+	for in, want := range map[string]float64{"0": 0, "0%": 0, "0.5%": 0.005, "100%": 1} {
+		if got, err := parsePercent(in); err != nil || got != want {
+			t.Errorf("parsePercent(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+}
+
+// The README lists every flag, so a new flag cannot go undocumented.
+func TestReadmeCoversEveryFlag(t *testing.T) {
+	readme, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var help bytes.Buffer
+	Main([]string{"help"}, &help, &help)
+	for _, line := range strings.Split(help.String(), "\n") {
+		if name, ok := strings.CutPrefix(line, "  --"); ok {
+			name, _, _ = strings.Cut(name, " ")
+			if !strings.Contains(string(readme), "`--"+name+"`") {
+				t.Errorf("README.md does not mention --%s", name)
+			}
+		}
+	}
+}

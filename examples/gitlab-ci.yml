@@ -1,0 +1,13 @@
+# Deploys to Kubernetes and fails the job if users would have seen errors.
+deploy:
+  image: golang:1.27
+  script:
+    - go install github.com/kawaisumi/zero-downtime-probe/cmd/zdprobe@v0.1.0
+    # Install kubectl and set up access to your cluster here.
+    - >
+      zdprobe run --url https://api.example.com/health
+      --max-p99 300ms --report-md zdprobe.md --report-json zdprobe.json --
+      sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web --timeout=5m'
+  artifacts:
+    when: always
+    paths: [zdprobe.md, zdprobe.json]
