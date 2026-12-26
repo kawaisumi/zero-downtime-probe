@@ -189,15 +189,15 @@ func runCommand(out *Outcome, opts Options) {
 				continue
 			}
 			out.Interrupted = sig
-			opts.Logf("got %s, passing it to the command", sig)
-			group.signal(sig)
+			group.signal(sig) // before anything that could fail, such as output
+			opts.Logf("got %s, passed it to the command", sig)
 			t := time.NewTimer(opts.KillAfter)
 			defer t.Stop()
 			kill = t.C
 		case <-kill:
-			opts.Logf("the command did not exit within %s, killing it", opts.KillAfter)
-			c.KilledByTimeout = true
 			group.kill()
+			opts.Logf("the command did not exit within %s, so it was killed", opts.KillAfter)
+			c.KilledByTimeout = true
 		}
 	}
 	c.EndAt = time.Since(out.Start)

@@ -91,7 +91,7 @@ deploy check asks something else: did anyone notice?
 | `--method` | GET | HTTP method |
 | `--header` | | Request header, such as `"Authorization: Bearer x"`. Repeat for more |
 | `--expect-status` | 2xx | Status codes that count as success, such as `2xx,304`. Redirects are not followed |
-| `--rps` | 20 | Requests per second in total, up to 1000 |
+| `--rps` | 20 | Requests per second in total, from 0.01 to 1000 |
 | `--timeout` | 2s | Time limit for one request |
 | `--connection-mode` | mixed | `keepalive`, `fresh`, or `mixed` for half each |
 | `--connections` | 5 | Reused connections to spread requests over. More of them watch more pods |
@@ -137,7 +137,8 @@ Failures are listed under the second in which the request was due.
 `zdprobe` never sends more than `--rps` requests per second, plus at most one retry
 each, which Go makes when a reused connection breaks. When the service slows down or
 hangs, at most `--rps` × `--timeout` requests stay open, with some headroom and never
-more than 2000. It does not catch up in a burst after a pause, and it closes every
+more than 2000. The same goes for connections, including ones that never get an
+answer. It does not catch up in a burst after a pause, and it closes every
 connection when it ends. With the defaults, that is 20 requests per second and about
 40 open requests against a service that hangs.
 

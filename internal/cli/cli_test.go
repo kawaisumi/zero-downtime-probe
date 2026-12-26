@@ -18,6 +18,7 @@ func TestBadUsageExitsWith2(t *testing.T) {
 		"other scheme":          {"run", "--url", "ftp://example.com"},
 		"unknown flag":          {"run", "--url", u, "--nope"},
 		"zero rps":              {"run", "--url", u, "--rps", "0"},
+		"tiny rps":              {"run", "--url", u, "--rps", "1e-10"},
 		"NaN rps":               {"run", "--url", u, "--rps", "NaN"},
 		"too many rps":          {"run", "--url", u, "--rps", "5000"},
 		"too many open":         {"run", "--url", u, "--rps", "1000", "--timeout", "3s"},

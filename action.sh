@@ -7,6 +7,11 @@ echo "report-json=$dir/report.json" >> "$GITHUB_OUTPUT"
 echo "report-md=$dir/report.md" >> "$GITHUB_OUTPUT"
 args=()
 while IFS= read -r line; do
+  # After "--", zdprobe would take the next lines as the deploy command.
+  if [ "$line" = -- ]; then
+    echo "::error::The flags input must not contain --. Use the command input."
+    exit 2
+  fi
   if [ -n "$line" ]; then args+=("$line"); fi
 done <<< "$ZD_FLAGS"
 args+=("--url=$ZD_URL" "--report-json=$dir/report.json" "--report-md=$dir/report.md")

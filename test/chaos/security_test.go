@@ -21,6 +21,16 @@ import (
 // refuses to send.
 func rawServer(t *testing.T, handle func(net.Conn, *http.Request)) string {
 	t.Helper()
+	return "http://" + rawListener(t, func(c net.Conn) {
+		if req, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+			handle(c, req)
+		}
+	})
+}
+
+// rawListener calls handle for each connection, and returns its address.
+func rawListener(t *testing.T, handle func(net.Conn)) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -34,13 +44,11 @@ func rawServer(t *testing.T, handle func(net.Conn, *http.Request)) string {
 			}
 			go func() {
 				defer c.Close()
-				if req, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
-					handle(c, req)
-				}
+				handle(c)
 			}()
 		}
 	}()
-	return "http://" + ln.Addr().String()
+	return ln.Addr().String()
 }
 
 // After a 101, net/http hands over a raw connection that ignores the context.

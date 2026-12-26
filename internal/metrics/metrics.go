@@ -38,6 +38,10 @@ func modeIndex(m probe.Mode) int {
 	return 0
 }
 
+// maxCausesPerSecond keeps a server that answers with ever-changing status codes
+// from filling the memory. Beyond it, only the class is kept.
+const maxCausesPerSecond = 8
+
 // Add stores one result.
 func (r *Recorder) Add(res probe.Result) {
 	r.mu.Lock()
@@ -58,7 +62,11 @@ func (r *Recorder) Add(res probe.Result) {
 	if sec.causes == nil {
 		sec.causes = map[Cause]int{}
 	}
-	sec.causes[Cause{Class: res.Class, Detail: res.Detail, Mode: res.Mode}]++
+	cause := Cause{Class: res.Class, Detail: res.Detail, Mode: res.Mode}
+	if _, known := sec.causes[cause]; !known && len(sec.causes) >= maxCausesPerSecond {
+		cause.Detail = "other"
+	}
+	sec.causes[cause]++
 	if res.Hidden {
 		sec.hidden++
 	}

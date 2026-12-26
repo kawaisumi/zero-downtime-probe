@@ -81,37 +81,52 @@ const MaxInFlight = 2000
 // maxLate is how far a request may fall behind before it is skipped.
 const maxLate = time.Second
 
+// maxOpen is how many requests may be open at once. Each request ends within
+// Timeout, so RPS x Timeout is always enough unless this machine itself falls
+// behind. The rest is headroom for that.
+func (c Config) maxOpen() int {
+	return min(int(math.Ceil(c.RPS*c.Timeout.Seconds()*1.5))+10, MaxInFlight)
+}
+
 // Run sends requests until stop is done, then waits for those in flight.
 // Cancelling abort drops the requests in flight without recording them.
 // record may be called from many goroutines at once.
 func Run(stop, abort context.Context, cfg Config, start time.Time, record func(Result)) {
 	c := newClient(cfg)
 	defer c.close()
+	schedule(stop, abort, cfg, start, record, c.do)
+}
 
-	// Each request ends within Timeout, so RPS x Timeout slots are always enough
-	// unless this machine itself falls behind. The rest is headroom for that.
-	limit := min(int(math.Ceil(cfg.RPS*cfg.Timeout.Seconds()*1.5))+10, MaxInFlight)
-	slots := make(chan struct{}, limit)
-
+func schedule(stop, abort context.Context, cfg Config, start time.Time, record func(Result), send func(context.Context, Mode) Result) {
+	slots := make(chan struct{}, cfg.maxOpen())
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	<-timer.C
 
+	var end time.Time // when stop was seen
 	for n := 0; ; n++ {
 		// Times come from the start, not from the last tick, so delays do not add up.
 		offset := cfg.offset(n)
 		due := start.Add(offset)
-		timer.Reset(time.Until(due))
-		select {
-		case <-stop.Done():
-			return
-		case <-abort.Done():
-			return
-		case <-timer.C:
+		if end.IsZero() {
+			timer.Reset(time.Until(due))
+			select {
+			case <-stop.Done():
+			case <-abort.Done():
+			case <-timer.C:
+			}
+			if stop.Err() != nil {
+				end = time.Now()
+			}
 		}
-		if stop.Err() != nil {
+		if abort.Err() != nil {
+			return
+		}
+		// Requests that were due before the end still count. If this process was
+		// paused until after the end, leaving them out would hide a blind spot.
+		if !end.IsZero() && !due.Before(end) {
 			return
 		}
 
@@ -123,8 +138,8 @@ func Run(stop, abort context.Context, cfg Config, start time.Time, record func(R
 			}
 		}
 
-		// After this process was paused, sending everything that is overdue would
-		// hit the service with a burst.
+		// After a pause, sending everything that is overdue would hit the service
+		// with a burst.
 		if time.Since(due) > maxLate {
 			record(Result{Offset: offset, Mode: mode, Class: Dropped, Detail: "this machine was paused or overloaded"})
 			continue
@@ -137,7 +152,7 @@ func Run(stop, abort context.Context, cfg Config, start time.Time, record func(R
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			res := c.do(abort, mode)
+			res := send(abort, mode)
 			if abort.Err() != nil {
 				return
 			}

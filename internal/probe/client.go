@@ -50,6 +50,7 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 	return &http.Transport{
 		// Proxy stays nil on purpose: a proxy would hide connection failures.
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx = dialContext(ctx)
 			conn, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
@@ -59,6 +60,7 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 		// TLS is set up here so that trackedConn sits on top of it. Below it, the
 		// close_notify alert of a discarded connection would look like a request.
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx = dialContext(ctx)
 			raw, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
@@ -76,7 +78,7 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 			}
 			if err != nil {
 				raw.Close()
-				return nil, err
+				return nil, &handshakeError{err}
 			}
 			return &trackedConn{Conn: conn}, nil
 		},
@@ -88,6 +90,25 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 		MaxResponseHeaderBytes: 256 << 10,
 	}
 }
+
+type requestKey struct{}
+
+// dialContext returns the context of the request that asked for a connection.
+//
+// net/http lets a dial go on after its request has ended, with no limit. When a
+// service stops answering, those dials would pile up and bury it. With the
+// context of the request, no dial outlives its request.
+func dialContext(ctx context.Context) context.Context {
+	if req, ok := ctx.Value(requestKey{}).(context.Context); ok {
+		return req
+	}
+	return ctx
+}
+
+// handshakeError marks errors from the TLS handshake.
+type handshakeError struct{ error }
+
+func (e *handshakeError) Unwrap() error { return e.error }
 
 func (c *client) close() {
 	for _, t := range append(c.keepalive, c.fresh) {
@@ -108,8 +129,10 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 
-	tr := &trace{}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, tr.hooks()), c.cfg.Method, c.cfg.URL, nil)
+	tr := &trace{cancel: cancel}
+	ctx = httptrace.WithClientTrace(ctx, tr.hooks())
+	ctx = context.WithValue(ctx, requestKey{}, ctx)
+	req, err := http.NewRequestWithContext(ctx, c.cfg.Method, c.cfg.URL, nil)
 	if err != nil {
 		res.Class, res.Detail = ProtocolErr, "cannot build request"
 		return res
@@ -178,12 +201,13 @@ type trace struct {
 	mu       sync.Mutex
 	attempts []attempt
 	tls      bool
+	cancel   context.CancelFunc // ends the request
 }
 
 type attempt struct {
 	conn  *trackedConn
 	start int64 // conn.written when this attempt got the connection
-	end   int64 // conn.written when the next attempt began
+	end   int64 // conn.written when the next attempt began, or 0 for the last one
 }
 
 func (t *trace) hooks() *httptrace.ClientTrace {
@@ -194,6 +218,12 @@ func (t *trace) hooks() *httptrace.ClientTrace {
 			defer t.mu.Unlock()
 			if n := len(t.attempts); n > 0 {
 				t.attempts[n-1].end = t.attempts[n-1].conn.written.Load()
+			}
+			if t.sent() > maxSends-1 {
+				// net/http resends as long as reused connections keep breaking.
+				// Closing the connection makes sure that nothing more goes out.
+				t.cancel()
+				conn.Close()
 			}
 			t.attempts = append(t.attempts, attempt{conn: conn, start: conn.written.Load()})
 		},
@@ -218,10 +248,26 @@ func (t *trace) connected() bool {
 	return len(t.attempts) > 0
 }
 
+// inTLS reports whether the request was still waiting for a handshake. A request
+// that got a reused connection does not care about a handshake next to it.
 func (t *trace) inTLS() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.tls
+	return t.tls && len(t.attempts) == 0
+}
+
+// maxSends is how often one request may go out: once, and one retry.
+const maxSends = 2
+
+// sent counts the earlier attempts that reached the network. It needs t.mu.
+func (t *trace) sent() int {
+	n := 0
+	for _, a := range t.attempts {
+		if a.end > a.start {
+			n++
+		}
+	}
+	return n
 }
 
 // retriedAfterDisconnect reports whether an earlier attempt was sent on a connection
@@ -232,12 +278,7 @@ func (t *trace) inTLS() bool {
 func (t *trace) retriedAfterDisconnect() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for i := 0; i < len(t.attempts)-1; i++ {
-		if a := t.attempts[i]; a.end > a.start {
-			return true
-		}
-	}
-	return false
+	return t.sent() > 0
 }
 
 // Result is the outcome of one scheduled request.

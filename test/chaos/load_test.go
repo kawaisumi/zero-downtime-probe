@@ -98,6 +98,9 @@ func TestRetriesAreBounded(t *testing.T) {
 	if n := arrived.Load(); n > int64(2*r.Requests) {
 		t.Errorf("%d requests arrived for %d probes", n, r.Requests)
 	}
+	if n := arrived.Load(); n <= int64(r.Requests) {
+		t.Errorf("%d requests arrived for %d probes, so nothing was retried and this proves nothing", n, r.Requests)
+	}
 }
 
 // Drops and polite closes at random moments: every drop counts, nothing else.

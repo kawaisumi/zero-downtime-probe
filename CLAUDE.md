@@ -10,7 +10,7 @@ if a file has changed since.
 ```
 gofmt -l .                 # must print nothing
 go vet ./... && GOOS=windows go vet ./...
-go test -race ./...        # about a minute
+go test -race ./...        # about 90 seconds
 ```
 
 If you touched `internal/probe`, `internal/runner` or `test/k8s`, also run
@@ -51,6 +51,13 @@ them on every push and pull request.
   Add new flags to `TestUsageErrorsDoNotEchoValues`.
 - Every wait must end on a signal, and every read of a response must end on the
   timeout. After a 101 the context has no effect.
+- A limit on requests is not a limit on connections. net/http goes on dialing after
+  a request has ended. Count connections from outside, with servers that accept and
+  say nothing, and with addresses that do not answer. `TestConnectionsDoNotPileUp`.
+- A test proves something only after you have seen it fail. Break the protection and
+  run it. Round two of the review found five protections that no test covered.
+- When interrupted, pass the signal on before printing or doing anything else.
+- When a run ends, account for every request that was due. Silence is not a pass.
 - Do not assume a minimum size for a request or a connection's traffic.
 - Peak memory from rusage includes the parent process before exec. Read `VmHWM`.
 - A test with a tight deadline must not be parallel with heavy ones.

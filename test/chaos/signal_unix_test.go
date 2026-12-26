@@ -75,6 +75,23 @@ func TestBackgroundChildDoesNotHangTheRun(t *testing.T) {
 	}
 }
 
+// Deploy scripts start other programs, and those must stop as well.
+func TestInterruptReachesGrandchildren(t *testing.T) {
+	if tty, err := os.Open("/dev/tty"); err == nil {
+		tty.Close()
+		t.Skip("with a terminal, the command shares our process group on purpose")
+	}
+	url := serve(t, ok)
+	log := filepath.Join(t.TempDir(), "log")
+	inner := `trap 'echo caught >> "$0"; exit 0' TERM; for i in $(seq 100); do sleep 0.05; done`
+	interruptAfter(t, time.Second, syscall.SIGTERM)
+	r := zdprobe(t, "--url", url, "--warmup", "200ms", "--", "sh", "-c", `sh -c "$1" "$0" & trap : TERM; wait; wait`, log, inner)
+	r.requireExit(t, 143)
+	if got, _ := os.ReadFile(log); string(got) != "caught\n" {
+		t.Errorf("grandchild log = %q", got)
+	}
+}
+
 // The run is over, but slow requests are still open.
 func TestInterruptWhileWaitingForLastRequests(t *testing.T) {
 	url := serve(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })

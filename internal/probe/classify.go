@@ -37,6 +37,10 @@ const (
 // what the server sent, which can hold request secrets it echoed, links or
 // mentions, and all of that would end up in a public pull request.
 func classifyError(err error, connected, inTLSHandshake bool) (Class, string) {
+	var handshakeErr *handshakeError
+	if errors.As(err, &handshakeErr) {
+		inTLSHandshake = true
+	}
 	for _, local := range []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.EADDRNOTAVAIL, syscall.ENOBUFS} {
 		if errors.Is(err, local) {
 			return Dropped, "this machine ran out of sockets, ports or file descriptors"

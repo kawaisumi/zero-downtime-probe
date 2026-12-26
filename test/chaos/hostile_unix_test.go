@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -121,13 +122,17 @@ func TestNothingLeaksDuringARun(t *testing.T) {
 		t.Skip("needs /proc")
 	}
 	bin := buildBinary(t)
-	for name, handler := range map[string]http.HandlerFunc{
-		"healthy":  ok,
-		"breaking": func(w http.ResponseWriter, _ *http.Request) { hangUp(w, true) },
+	silent := rawListener(t, func(c net.Conn) { io.Copy(io.Discard, c) })
+	var status atomic.Int64
+	for name, url := range map[string]string{
+		"healthy":  serve(t, ok),
+		"breaking": serve(t, func(w http.ResponseWriter, _ *http.Request) { hangUp(w, true) }),
+		"statuses": serve(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200 + int(status.Add(1)%800)) }),
+		"silent":   "https://" + silent,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.Command(bin, "run", "--url", serve(t, handler), "--rps", "300", "--duration", "14s")
+			cmd := exec.Command(bin, "run", "--url", url, "--rps", "300", "--timeout", "1s", "--duration", "14s")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -216,6 +221,103 @@ func TestNoBurstAfterAPause(t *testing.T) {
 	}
 }
 
+// The end of the run may pass while the machine is paused. The missed requests
+// must still show up, or the blind spot would look like a pass.
+func TestPausePastTheEndDoesNotPass(t *testing.T) {
+	t.Parallel()
+	bin := buildBinary(t)
+	url := serve(t, ok)
+	for range 5 { // the bug showed up in most runs, not in all
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command(bin, "run", "--url", url, "--rps", "50", "--duration", "3s")
+			var buf syncBuffer
+			cmd.Stdout = &buf
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+			cmd.Process.Signal(syscall.SIGSTOP)
+			time.Sleep(4 * time.Second)
+			cmd.Process.Signal(syscall.SIGCONT)
+			cmd.Wait()
+			if code := cmd.ProcessState.ExitCode(); code != 1 || !strings.Contains(buf.String(), "paused or overloaded") {
+				t.Errorf("exit code = %d, want 1 with the blind spot reported\n%s", code, buf.String())
+			}
+		})
+	}
+}
+
+// The log reader of a CI job may be gone before the job is cancelled.
+func TestSignalReachesTheCommandWithoutAReader(t *testing.T) {
+	t.Parallel()
+	bin := buildBinary(t)
+	log := filepath.Join(t.TempDir(), "log")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The script must not write to the broken pipe itself, or that would end it.
+	cmd := exec.Command(bin, "run", "--url", serve(t, ok), "--warmup", "200ms", "--",
+		"sh", "-c", `exec >/dev/null 2>&1; trap 'echo caught >> "$0"; exit 1' TERM; echo started >> "$0"; for i in $(seq 100); do sleep 0.05; done; echo finished >> "$0"`, log)
+	cmd.Stdout, cmd.Stderr = w, w
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	time.Sleep(time.Second)
+	r.Close()
+	cmd.Process.Signal(syscall.SIGTERM)
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 143 {
+		t.Errorf("exit code = %d, want 143", code)
+	}
+	if got, _ := os.ReadFile(log); string(got) != "started\ncaught\n" {
+		t.Errorf("command log = %q", got)
+	}
+}
+
+// A service that accepts connections and then says nothing, or a deleted pod
+// that does not even accept. Requests time out, and their connections must end
+// with them.
+func TestConnectionsDoNotPileUp(t *testing.T) {
+	t.Parallel()
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("needs /proc")
+	}
+	bin := buildBinary(t)
+	silent := rawListener(t, func(c net.Conn) { io.Copy(io.Discard, c) })
+	upgrade := rawServer(t, func(c net.Conn, _ *http.Request) { hostile["switching protocols"](c) })
+	for name, tc := range map[string]struct {
+		url string
+		max int
+	}{
+		"no TLS handshake": {"https://" + silent, 90},
+		"no HTTP response": {"http://" + silent, 90},
+		"no connection":    {"http://" + silentAddr(t), 90},
+		"upgrade":          {upgrade, 25}, // each ends at once
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// 100 per second for half a second each make 50.
+			cmd := exec.Command(bin, "run", "--url", tc.url, "--rps", "100", "--timeout", "500ms", "--duration", "4s")
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			peak := 0
+			for range 35 {
+				time.Sleep(100 * time.Millisecond)
+				fds, _ := os.ReadDir("/proc/" + strconv.Itoa(cmd.Process.Pid) + "/fd")
+				peak = max(peak, len(fds))
+			}
+			cmd.Wait()
+			if peak < 5 || peak > tc.max {
+				t.Errorf("up to %d open files, want at most %d", peak, tc.max)
+			}
+		})
+	}
+}
+
 // Only the command input may run as code. The rest can come from places that an
 // attacker controls, such as a preview URL built from a branch name.
 func TestActionInputsAreNotRunAsCode(t *testing.T) {
@@ -233,6 +335,7 @@ func TestActionInputsAreNotRunAsCode(t *testing.T) {
 		"newline":          {target + "\ntouch pwned", "--duration=300ms", 2},
 		"flags as code":    {target, "--duration=300ms\n$(touch pwned)\n; touch pwned", 2},
 		"flags as glob":    {target, "--duration=300ms\n*", 2},
+		"flags as command": {target, "--url=" + target + "\n--warmup=0\n--cooldown=0\n--\ntouch\npwned", 2},
 		"url as a flag":    {"--insecure", "--duration=300ms", 2},
 		"url as a command": {"-- touch pwned", "--duration=300ms", 2},
 		"forged output":    {target + "\nreport-json=/etc/passwd", "--duration=300ms", 2},
@@ -265,6 +368,32 @@ func TestActionInputsAreNotRunAsCode(t *testing.T) {
 				t.Errorf("step outputs = %q", got)
 			}
 		})
+	}
+}
+
+// Each line of the flags input is one argument, exactly as written.
+func TestActionFlagsAreNotSplit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.Symlink(buildBinary(t), filepath.Join(dir, "zdprobe")); err != nil {
+		t.Fatal(err)
+	}
+	script, err := filepath.Abs("../../action.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const value = "a  b * $HOME 'c'"
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test") != value {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	cmd := exec.Command("bash", script)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "OUT="+dir, "GITHUB_OUTPUT="+filepath.Join(dir, "output"), "GITHUB_STEP_SUMMARY="+filepath.Join(dir, "summary"),
+		"ZD_URL="+url, "ZD_FLAGS=--duration=300ms\n--header=X-Test: "+value, "ZD_COMMAND=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("the header arrived changed: %v\n%s", err, out)
 	}
 }
 

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -41,6 +42,33 @@ func TestLongRunsFitInMemory(t *testing.T) {
 	}
 	if s := rec.Summarize(); s.Requests != n || s.Errors != n/3 {
 		t.Errorf("lost results: %d requests, %d errors", s.Requests, s.Errors)
+	}
+}
+
+// A server that keeps changing its status code, for 10 minutes at 1000 rps.
+func TestChangingErrorsFitInMemory(t *testing.T) {
+	const n = 600_000
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var rec Recorder
+	for i := range n {
+		r := at(float64(i)/1000, probe.HTTP5xx, time.Millisecond)
+		r.Detail = fmt.Sprintf("HTTP %d", 100+i%900)
+		rec.Add(r)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if mb := (after.HeapAlloc - before.HeapAlloc) >> 20; mb > 10 {
+		t.Errorf("%d results take %d MB", n, mb)
+	}
+	s := rec.Summarize()
+	total := 0
+	for _, c := range s.Causes {
+		total += c.Count
+	}
+	if s.Errors != n || total != n {
+		t.Errorf("%d errors, and %d in the causes, want %d", s.Errors, total, n)
 	}
 }
 

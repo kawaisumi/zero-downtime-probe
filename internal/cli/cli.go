@@ -130,6 +130,12 @@ func run(cfg config, stdout, stderr io.Writer) int {
 		signal.Notify(signals, syscall.SIGHUP)
 	}
 	defer signal.Stop(signals)
+	// When the reader of our output goes away, Go would end this process, and the
+	// deploy would go on without it. Catching the signal turns that into a write
+	// error. Ignoring it instead would also change it for the command.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
 
 	cfg.opts.Stdin, cfg.opts.Stdout, cfg.opts.Stderr = os.Stdin, human, stderr
 	cfg.opts.Signals = signals
@@ -273,7 +279,7 @@ func flags(raw *rawFlags) *flag.FlagSet {
 	fs.StringVar(&raw.method, "method", "GET", "HTTP `method`")
 	fs.Var(raw.header, "header", "request header as `\"Name: value\"`; repeat for more")
 	fs.StringVar(&raw.expect, "expect-status", "2xx", "status `codes` that count as success, such as 2xx,304")
-	fs.Float64Var(&raw.rps, "rps", 20, "requests per second in total, up to 1000")
+	fs.Float64Var(&raw.rps, "rps", 20, "requests per second in total, from 0.01 to 1000")
 	fs.DurationVar(&raw.timeout, "timeout", 2*time.Second, "time limit for one request")
 	fs.StringVar(&raw.mode, "connection-mode", "mixed", "keepalive (reuse connections), fresh (a new one each time) or mixed (half each)")
 	fs.IntVar(&raw.connections, "connections", 5, "reused connections to spread requests over, so that more than one pod is watched")
@@ -363,8 +369,8 @@ func parse(args []string) (config, error) {
 	if !isToken(raw.method) {
 		return cfg, errors.New("--method is not a valid HTTP method")
 	}
-	if math.IsNaN(raw.rps) || raw.rps <= 0 || raw.rps > 1000 {
-		return cfg, errors.New("--rps must be above 0 and at most 1000; this is a probe, not a load test")
+	if math.IsNaN(raw.rps) || raw.rps < 0.01 || raw.rps > 1000 {
+		return cfg, errors.New("--rps must be between 0.01 and 1000; this is a probe, not a load test")
 	}
 	if raw.connections < 1 || raw.connections > 1000 {
 		return cfg, errors.New("--connections must be between 1 and 1000")
