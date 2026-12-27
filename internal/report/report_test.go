@@ -398,3 +398,14 @@ func TestOnlyUsableStatusCodesAreSuggested(t *testing.T) {
 		}
 	}
 }
+
+func TestFailingAtTheEndHasACode(t *testing.T) {
+	d := Data{Verdict: Fail}
+	early := slices.Concat(each(0, 9, probe.OK), each(1, 4, probe.HTTP5xx), each(1, 9, probe.OK))
+	if got := codesFor(run(slices.Concat(early, each(2, 9, probe.OK), each(3, 4, probe.HTTP5xx), each(3, 9, probe.OK))...), d); !slices.Equal(got, []string{warnFailingAtEnd}) {
+		t.Errorf("failing at the end: %q", got)
+	}
+	if got := codesFor(run(slices.Concat(early, each(2, 20, probe.OK), each(3, 20, probe.OK))...), d); len(got) != 0 {
+		t.Errorf("failing only before: %q", got)
+	}
+}

@@ -3,10 +3,12 @@
 package chaos
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -175,4 +177,29 @@ func TestSignalEndsAStuckFinalReport(t *testing.T) {
 	if raw, _ := os.ReadFile(js); !strings.Contains(string(raw), `"verdict": "pass"`) {
 		t.Errorf("the file report is missing: %q", raw)
 	}
+}
+
+// A proxy would hide connection failures. Go never uses one for localhost, so this
+// needs another name, and its own process, because Go reads the settings only once.
+func TestProxySettingsAreIgnored(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int64
+	proxy := serve(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) })
+	cmd := exec.Command(buildBinary(t), "run", "--url", "http://service.invalid/", "--duration", "300ms")
+	cmd.Env = append(os.Environ(), "HTTP_PROXY="+proxy, "http_proxy="+proxy, "NO_PROXY=", "no_proxy=")
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != 1 || hits.Load() != 0 {
+		t.Errorf("exit code = %d with %d requests to the proxy\n%s", code, hits.Load(), out)
+	}
+}
+
+func TestHostHeaderIsSent(t *testing.T) {
+	t.Parallel()
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "shop.example" {
+			w.WriteHeader(http.StatusMisdirectedRequest)
+		}
+	})
+	zdprobe(t, "--url", url, "--duration", "300ms", "--header", "Host: shop.example").requireExit(t, 0)
+	zdprobe(t, "--url", url, "--duration", "300ms").requireExit(t, 1)
 }

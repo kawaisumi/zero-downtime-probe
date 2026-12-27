@@ -137,3 +137,19 @@ func TestCommandReadsStdin(t *testing.T) {
 		t.Error("the script did not run")
 	}
 }
+
+// Requests that are cut off by Ctrl-C did not fail.
+func TestInterruptedRequestsAreNoFailures(t *testing.T) {
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	interruptAfter(t, time.Second, syscall.SIGINT)
+	r := zdprobe(t, "--url", url, "--timeout", "5s", "--duration", "30s")
+	r.requireExit(t, 130)
+	if r.Errors != 0 || r.Requests != 0 {
+		t.Errorf("%d requests with %d failures, want none", r.Requests, r.Errors)
+	}
+}
