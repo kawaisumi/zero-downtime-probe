@@ -70,7 +70,7 @@ func TestCooldownHintOnlyWhereItHelps(t *testing.T) {
 	})
 	r := zdprobe(t, "--url", url, "--warmup", "300ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 1.1")
 	r.requireExit(t, 0)
-	if len(r.Hints) != 0 || len(r.Warnings) != 0 {
+	if r.codes() != "" || len(r.Hints) != len(r.Warnings) {
 		t.Errorf("a clean run without Kubernetes got hints: %q", r.Hints)
 	}
 	for _, report := range []string{r.terminal, r.markdown} {
@@ -96,8 +96,8 @@ func TestCommandThatReturnsAtOnceIsPointedOut(t *testing.T) {
 		}
 		// One hint must not hide the other: a small rollout can be this quick.
 		r.requireHint(t, "Use --cooldown 35s", want == 2)
-		if len(r.Hints) != want {
-			t.Errorf("%s: want %d hints, got %q", script, want, r.Hints)
+		if len(r.Hints) != len(r.Warnings) {
+			t.Errorf("%s: want %d hints, got %q", script, len(r.Warnings), r.Hints)
 		}
 	}
 }

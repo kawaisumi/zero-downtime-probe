@@ -91,6 +91,9 @@ them on every push and pull request.
 - A retry can fail too, and some requests get no retry, so failures and drops on the
   server are not always equal. Compare them with `requireDrops`, which stays exact on a
   slow machine. Its count went wrong twice, so `TestDropsAreWorkedOut` has the cases.
+- On a busy machine, any run can have a slow request, and the report then rightly says
+  so. Compare warnings with `codes`, which leaves that one out, and never by the number
+  of hints alone. `TestCodesLeaveOutSlowRequests`.
 - Test with a real network delay, not only on localhost. On localhost a clean shutdown
   looks clean, and over 100 ms it failed most runs. What counts as a close race must
   never excuse a request that the server got: `TestCloseRace`.

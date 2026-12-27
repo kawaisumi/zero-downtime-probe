@@ -149,13 +149,26 @@ func (r result) requireOnly(t *testing.T, class string) {
 	}
 }
 
-// codes lists the warnings that programs see.
+// codes lists the warnings that programs see, without slow_requests: on a busy machine, any run can have
+// a slow request, and is then right to say so.
 func (r result) codes() string {
 	var out []string
 	for _, w := range r.Warnings {
-		out = append(out, w.Code)
+		if w.Code != "slow_requests" {
+			out = append(out, w.Code)
+		}
 	}
 	return strings.Join(out, " ")
+}
+
+func TestCodesLeaveOutSlowRequests(t *testing.T) {
+	var r result
+	if err := json.Unmarshal([]byte(`{"warnings":[{"code":"slow_requests"},{"code":"long_answers"}]}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.codes(); got != "long_answers" {
+		t.Errorf("codes: %q", got)
+	}
 }
 
 // drops works out how often the server must have dropped a request. A retry usually
