@@ -64,7 +64,7 @@ func repeat(c net.Conn, s string, pause time.Duration) {
 	}
 }
 
-// Every hostile server must be reported as a failure, in time and in little
+// Every hostile server must be reported, in time and in little
 // memory, and must not be able to block Ctrl-C.
 func TestHostileServers(t *testing.T) {
 	t.Parallel()
@@ -76,8 +76,15 @@ func TestHostileServers(t *testing.T) {
 
 			report := filepath.Join(t.TempDir(), "report.json")
 			out, code, took, memMB := runBinary(t, bin, 0, "--url", url, "--duration", "1s", "--timeout", "1s", "--report-json", report)
-			if code != 1 {
-				t.Errorf("exit code = %d, want 1\n%s", code, out)
+			want := 1
+			if name == "endless body" { // no different from a large page, so a pass that says so
+				want = 0
+				if !strings.Contains(out, "longer than 1 MB") {
+					t.Errorf("no word about the part that was not read:\n%s", out)
+				}
+			}
+			if code != want {
+				t.Errorf("exit code = %d, want %d\n%s", code, want, out)
 			}
 			if took > 6*time.Second {
 				t.Errorf("the run took %s", took)

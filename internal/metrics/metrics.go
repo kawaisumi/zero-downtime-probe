@@ -25,6 +25,7 @@ type second struct {
 	causes map[Cause]int
 	hidden int
 	races  int
+	cut    int
 	reused int
 }
 
@@ -57,6 +58,9 @@ func (r *Recorder) Add(res probe.Result) {
 	if res.CloseRace {
 		sec.races++
 	}
+	if res.CutShort {
+		sec.cut++
+	}
 	if res.Reused {
 		sec.reused++
 	}
@@ -88,6 +92,7 @@ type Summary struct {
 	// CloseRaces counts requests that met a connection the server had closed before
 	// they can have reached it. They worked on the second attempt and are no errors.
 	CloseRaces int
+	CutShort   int // answers of which only the first part was read
 	Reused     int // requests on a connection that was used before
 	Latency    Latency
 	Causes     []Cause // most frequent first
@@ -190,6 +195,7 @@ func (r *Recorder) Summarize() Summary {
 		s.Errors += out.Errors
 		s.Hidden += sec.hidden
 		s.CloseRaces += sec.races
+		s.CutShort += sec.cut
 		s.Reused += sec.reused
 		if out.Errors == 0 {
 			continue

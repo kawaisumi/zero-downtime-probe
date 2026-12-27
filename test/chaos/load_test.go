@@ -1,10 +1,13 @@
 package chaos
 
 import (
+	"bufio"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -161,5 +164,93 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	r.requireExit(t, 0)
 	if n := l.total.Load(); n != 0 {
 		t.Errorf("%d requests reached the redirect target", n)
+	}
+}
+
+// A server that sends as fast as it can, in every part of an answer that has no end.
+// What counts is what leaves the server, not what the client reads.
+func TestTrafficIsLimited(t *testing.T) {
+	t.Parallel()
+	block := strings.Repeat("x", 32<<10)
+	for name, c := range map[string]struct {
+		head, more string
+		exit       int
+	}{
+		"body":             {"HTTP/1.1 200 OK\r\n\r\n", block, 0},
+		"chunks":           {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "8000\r\n" + block + "\r\n", 0},
+		"declared length":  {"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", block, 0},
+		"chunk extensions": {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "1;" + strings.Repeat("e", 2000) + "\r\nx\r\n", 1},
+		"tiny chunks":      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", strings.Repeat("1;eeeeeeeeeeee\r\nx\r\n", 1000), 1},
+		"trailers":         {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: A\r\n\r\n0\r\n", "A: " + block + "\r\n", 1},
+		"headers":          {"HTTP/1.1 200 OK\r\n", "A: " + block + "\r\n", 1},
+		"early hints":      {"", "HTTP/1.1 103 Early Hints\r\nLink: " + strings.Repeat("l", 2000) + "\r\n\r\n", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			var sent, requests atomic.Int64
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+							return
+						}
+						requests.Add(1)
+						for s := c.head; ; s = c.more {
+							n, err := io.WriteString(conn, s)
+							sent.Add(int64(n))
+							if err != nil {
+								return
+							}
+						}
+					}()
+				}
+			}()
+			r := zdprobe(t, "--url", "http://"+ln.Addr().String(), "--duration", "1s", "--timeout", "2s")
+			r.requireExit(t, c.exit)
+			if requests.Load() < 10 {
+				t.Fatalf("only %d requests, so this proves nothing", requests.Load())
+			}
+			// Up to 2 MB that the client reads, and up to 10 MB that the buffers of both
+			// sides can hold on Linux.
+			if per := sent.Load() / requests.Load(); per > 12<<20 {
+				t.Errorf("%d MB per request left the server", per>>20)
+			} else {
+				t.Logf("%d KB per request", per>>10)
+			}
+			if long := r.codes() == "long_answers"; c.exit == 0 && !long {
+				t.Errorf("warnings: %q", r.codes())
+			}
+		})
+	}
+}
+
+// A normal page must arrive whole, with the connection kept.
+func TestAnswersUpToTheLimitAreReadWhole(t *testing.T) {
+	t.Parallel()
+	page := make([]byte, 1<<20)
+	l := newLoad()
+	var news atomic.Int64
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { l.total.Add(1); w.Write(page) }))
+	s.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			news.Add(1)
+		}
+	}
+	s.Start()
+	t.Cleanup(s.Close)
+	r := zdprobe(t, "--url", s.URL, "--duration", "2s", "--connection-mode", "keepalive", "--connections", "2")
+	r.requireExit(t, 0)
+	if strings.Contains(r.codes(), "long_answers") || news.Load() > l.total.Load()/2 {
+		t.Errorf("%d connections for %d requests, warnings %q", news.Load(), l.total.Load(), r.codes())
 	}
 }

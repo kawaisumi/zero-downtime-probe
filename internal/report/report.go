@@ -106,13 +106,14 @@ const (
 	warnSlow           = "slow_requests"
 	warnBlindSpot      = "blind_spot"
 	warnCloseRaces     = "close_races"
+	warnLongAnswers    = "long_answers"
 	warnDownAtEnd      = "down_at_end"
 	warnFailingAtEnd   = "failing_at_end"
 	warnUnknownAtEnd   = "unknown_at_end"
 )
 
 // WarningCodes lists every code that a report can have.
-var WarningCodes = []string{warnNothingWatched, warnVeryShort, warnCooldown, warnFewOpen, warnLowRate, warnSlow, warnBlindSpot, warnCloseRaces, warnDownAtEnd, warnFailingAtEnd, warnUnknownAtEnd}
+var WarningCodes = []string{warnNothingWatched, warnVeryShort, warnCooldown, warnFewOpen, warnLowRate, warnSlow, warnBlindSpot, warnCloseRaces, warnLongAnswers, warnDownAtEnd, warnFailingAtEnd, warnUnknownAtEnd}
 
 // advice is one sentence or two for people. With a code, it is also a warning that
 // programs can act on: the result may not mean what it seems to.
@@ -210,6 +211,9 @@ func (d Data) advice() []advice {
 	}
 	if s.CloseRaces > 0 {
 		warn(warnCloseRaces, "Close races: %d. A request met a reused connection that the server had already closed when it can have arrived, and worked on a second attempt, so it does not count as failed. Browsers retry too, but a POST request would have failed. To avoid it, answer with \"Connection: close\" for some seconds before a process exits.", s.CloseRaces)
+	}
+	if s.CutShort > 0 {
+		warn(warnLongAnswers, "%d answers were longer than 1 MB. To spare the service, only the first part was read and the connection was closed, so this run cannot see answers that break off later, and reuses fewer connections. Probe a smaller page.", s.CutShort)
 	}
 	if d.Config.RPS > 0 && d.Config.RPS < 1 {
 		warn(warnLowRate, "At %g requests/s, an interruption shorter than %.0fs can go unnoticed. Raise --rps.", d.Config.RPS, 1/d.Config.RPS)

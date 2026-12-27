@@ -343,6 +343,14 @@ func TestCloseRacesAreReported(t *testing.T) {
 	}
 }
 
+func TestLongAnswersAreReported(t *testing.T) {
+	r := each(0, 9, probe.OK)
+	r[3].CutShort = true
+	if got := codesFor(run(r...), Data{Verdict: Pass}); !slices.Equal(got, []string{warnLongAnswers}) {
+		t.Errorf("codes: %q", got)
+	}
+}
+
 func TestBlindSpotHasACode(t *testing.T) {
 	d := Data{Verdict: Pass}
 	s := run(slices.Concat(each(0, 9, probe.OK), each(1, 9, probe.Dropped), each(2, 9, probe.OK))...)

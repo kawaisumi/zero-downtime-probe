@@ -161,8 +161,14 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 			// Read the whole body: a pod killed mid-response breaks here. After
 			// a 101 there is no body, only a raw connection that never ends and
 			// that ignores the context.
-			_, err = io.Copy(io.Discard, resp.Body)
+			var n int64
+			n, err = io.CopyN(io.Discard, resp.Body, maxBody+1)
+			if err == io.EOF {
+				err = nil
+			}
+			res.CutShort = n > maxBody
 		}
+		// After a body that was cut short, this closes the connection.
 		resp.Body.Close()
 	}
 
@@ -250,11 +256,23 @@ func (r *roundTrip) dial(ctx context.Context, network, addr string) (net.Conn, e
 // epoch makes monotonic times fit into atomic integers.
 var epoch = time.Now()
 
+// maxBody is how much of an answer is read. A limit on requests is no limit on
+// traffic: at 20 requests per second, a page of 10 MB would keep a service busy with
+// 200 MB per second.
+const maxBody = 1 << 20
+
+// maxAnswer is for everything else that a server can send in place of a body, such
+// as early hints, chunk extensions or trailers without end.
+const maxAnswer = 2 * maxBody
+
+var errAnswerTooLong = errors.New("the answer is too long")
+
 // trackedConn counts the bytes that net/http managed to send, and notes when
 // things happened. Times are since epoch, and 0 means never.
 type trackedConn struct {
 	net.Conn
 	written atomic.Int64
+	read    atomic.Int64 // since the current request got the connection
 	sentAt  atomic.Int64 // first write of the current request
 	readAt  atomic.Int64 // first read after that
 	endedAt atomic.Int64 // when the other side was seen to have closed it
@@ -262,6 +280,10 @@ type trackedConn struct {
 
 func (c *trackedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
+	if c.read.Add(int64(n)) > maxAnswer {
+		c.Conn.Close()
+		return 0, errAnswerTooLong
+	}
 	now := int64(time.Since(epoch))
 	if n > 0 && c.sentAt.Load() > 0 {
 		c.readAt.CompareAndSwap(0, now)
@@ -310,6 +332,7 @@ func (t *trace) hooks() *httptrace.ClientTrace {
 				t.cancel()
 				conn.Close()
 			}
+			conn.read.Store(0)
 			conn.sentAt.Store(0)
 			conn.readAt.Store(0)
 			t.attempts = append(t.attempts, attempt{conn: conn, start: conn.written.Load()})
@@ -432,6 +455,9 @@ type Result struct {
 	// CloseRace is set when the first attempt met a connection that the server had
 	// closed before the request can have reached it, and the second one worked.
 	CloseRace bool
+	// CutShort is set when the body was longer than maxBody. Whether the rest would
+	// have arrived is not known.
+	CutShort bool
 	// Reused is set when the request went out on a connection that was used before.
 	Reused bool
 }

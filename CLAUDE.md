@@ -55,6 +55,8 @@ them on every push and pull request.
 - A limit on requests is not a limit on connections. net/http goes on dialing after
   a request has ended. Count connections from outside, with servers that accept and
   say nothing, and with addresses that do not answer. `TestConnectionsDoNotPileUp`.
+- A limit on requests is not a limit on traffic either. Count bytes at the server, for
+  every part of an answer that can go on without end. `TestTrafficIsLimited`.
 - A test proves something only after you have seen it fail. Break the protection and
   run it. Round two of the review found five protections that no test covered.
 - When interrupted, pass the signal on before printing or doing anything else.

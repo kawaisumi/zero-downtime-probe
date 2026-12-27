@@ -70,6 +70,7 @@ warning added as an example:
 | `slow_requests` | A request took over 500 ms, and no limit covers short stalls |
 | `blind_spot` | This machine could not send some of the requests (`DROPPED`), so nothing is known about the service at those times |
 | `close_races` | Some requests only worked on a second attempt, see [close races](#close-races) |
+| `long_answers` | Some answers were over 1 MB and only read in part, so a break later in the answer goes unseen |
 | `down_at_end` | Every request failed when probing ended |
 | `failing_at_end` | Some requests failed when probing ended |
 | `unknown_at_end` | This machine could not send requests when probing ended |
@@ -118,9 +119,16 @@ alone does not do that.
 each, which Go makes when a reused connection breaks. When the service slows down or
 hangs, at most `--rps` × `--timeout` requests stay open, with some headroom and never
 more than 2000. The same goes for connections, including ones that never get an
-answer. It does not catch up in a burst after a pause, and it closes every
-connection when it ends. With the defaults, that is 20 requests per second and about
-40 open requests against a service that hangs.
+answer. With the defaults, that is 20 requests per second and about 40 open requests
+against a service that hangs. It closes every connection when it ends.
+
+When the machine that runs `zdprobe` was paused, up to one second of overdue requests
+goes out at once. Older ones are skipped and reported as `DROPPED`.
+
+It reads at most 1 MB of each answer and then closes the connection. A little more can
+already be on its way. So the traffic is at most about `--rps` × the size of your page,
+or × 1 MB for larger ones: 20 MB per second with the defaults. Choose a small page, and
+raise `--rps` only as far as your service can take.
 
 ## Limitations
 
