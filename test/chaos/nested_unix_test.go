@@ -3,6 +3,7 @@
 package chaos
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -68,21 +69,30 @@ func TestCancelledNestedRunStopsTheDeploy(t *testing.T) {
 	}
 }
 
-// The reader of our output is stuck, and the pipe to it is full.
-func TestSignalEndsTheRunWithAStuckReader(t *testing.T) {
-	t.Parallel()
-	bin := buildBinary(t)
+// fullPipe returns the end of a pipe that nobody reads and that takes no more.
+func fullPipe(t *testing.T) *os.File {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-	for {
-		if _, err := w.Write(make([]byte, 1)); err != nil {
-			break
-		}
+	t.Cleanup(func() { r.Close(); w.Close() })
+	for err == nil {
+		// Per write, because filling it can take long on a busy machine.
+		w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_, err = w.Write(make([]byte, 1))
 	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// The reader of our output is stuck, and the pipe to it is full.
+func TestSignalEndsTheRunWithAStuckReader(t *testing.T) {
+	t.Parallel()
+	bin := buildBinary(t)
+	w := fullPipe(t)
 	cmd := exec.Command(bin, "run", "--url", serve(t, ok), "--duration", "1m")
 	cmd.Stderr = w
 	if err := cmd.Start(); err != nil {

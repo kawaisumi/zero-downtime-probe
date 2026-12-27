@@ -61,6 +61,7 @@ them on every push and pull request.
 - When a run ends, account for every request that was due. Silence is not a pass.
 - Do not assume a minimum size for a request or a connection's traffic.
 - Peak memory from rusage includes the parent process before exec. Read `VmHWM`.
+- To test a stuck reader, use `fullPipe`. A pipe that is not quite full proves nothing.
 - A test with a tight deadline must not be parallel with heavy ones.
 - Try the command with stdin, with a terminal and without one. They differ.
 - URL queries, credentials, header values and command arguments must not reach

@@ -146,17 +146,7 @@ func TestReportsSurviveTheDeploy(t *testing.T) {
 func TestSignalEndsAStuckFinalReport(t *testing.T) {
 	t.Parallel()
 	bin := buildBinary(t)
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-	for {
-		if _, err := w.Write(make([]byte, 1)); err != nil {
-			break
-		}
-	}
+	w := fullPipe(t)
 	js := filepath.Join(t.TempDir(), "r.json")
 	cmd := exec.Command(bin, "run", "--url", serve(t, ok), "--duration", "500ms", "--report-json", js)
 	cmd.Stdout = w
