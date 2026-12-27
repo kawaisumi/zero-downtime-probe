@@ -158,13 +158,48 @@ func (r result) codes() string {
 	return strings.Join(out, " ")
 }
 
+// drops works out how often the server must have dropped a request. A retry usually
+// gets a new connection and works, so the failure is hidden. When the machine is
+// slow, more connections pile up, and the retry can meet another old one. That is one
+// visible failure and two drops. And net/http does not retry on a new connection,
+// which a server that knows clients by their port can take for an old one, because
+// ports come back. That is one visible failure and one drop.
+func (r result) drops() int {
+	retried, once := 0, 0
+	for _, c := range r.Causes {
+		switch {
+		case strings.Contains(c.Detail, "then retried"):
+			retried += c.Count
+		case c.Class == "CONN_RESET_OR_EOF":
+			once += c.Count
+		}
+	}
+	return r.HiddenRetries + 2*(retried-r.HiddenRetries) + once
+}
+
+func TestDropsAreWorkedOut(t *testing.T) {
+	const reset, again = "CONN_RESET_OR_EOF", "reused connection dropped, then retried by net/http"
+	for _, c := range []struct {
+		hidden, want int
+		causes       []cause
+	}{
+		{0, 0, nil},
+		{5, 5, []cause{{Class: reset, Detail: again, Count: 5}}},
+		{72, 112, []cause{{Class: reset, Detail: again, Count: 92}}},
+		{91, 138, []cause{{Class: reset, Detail: again, Count: 113}, {Class: reset, Detail: "EOF", Count: 3}}},
+		{0, 0, []cause{{Class: "TIMEOUT", Count: 3}}},
+	} {
+		if got := (result{HiddenRetries: c.hidden, Causes: c.causes}).drops(); got != c.want {
+			t.Errorf("%+v: %d drops, want %d", c.causes, got, c.want)
+		}
+	}
+}
+
 // requireDrops checks that the report accounts for every request that the server
-// dropped on a reused connection. A retry usually gets a new connection and works,
-// so the failure is hidden. When the machine is slow, more connections pile up, and
-// the retry can meet another old one. That is one visible failure and two drops.
+// dropped on a reused connection.
 func (r result) requireDrops(t *testing.T, drops int) {
 	t.Helper()
-	if visible := r.Errors - r.HiddenRetries; r.HiddenRetries+2*visible != drops || drops > 0 && r.HiddenRetries == 0 {
+	if r.drops() != drops || drops > 0 && r.HiddenRetries == 0 {
 		t.Errorf("the server dropped %d, but the report has %d failures of which %d hidden\n%s", drops, r.Errors, r.HiddenRetries, r.terminal)
 	}
 }
