@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 kubectl=${KUBECTL:-kubectl}
 zdprobe=${ZDPROBE:-zdprobe}
 reports=${REPORTS:-$(mktemp -d)}
+mkdir -p "$reports"
 
 node=$($kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 $kubectl apply -f abrupt.yaml -f graceful.yaml -f stubborn.yaml
@@ -31,7 +32,8 @@ roll graceful 30082 0
 # At 500 requests per second, some are always in progress when a pod gets killed.
 busy=(--rps 500 --connection-mode keepalive --connections 20)
 roll stubborn 30083 0 "${busy[@]}" --cooldown 1s
-grep -q -- "--cooldown 35s" "$reports/stubborn.md" || { echo "stubborn: no hint about the cooldown" >&2; exit 1; }
+grep -q '"cooldown_may_be_short"' "$reports/stubborn.json" || { echo "stubborn: no warning about the cooldown" >&2; exit 1; }
 sleep 22 # until those pods are gone
 roll stubborn 30083 1 "${busy[@]}" --cooldown 25s
+grep -q "ignored SIGTERM" "$reports/stubborn.md" || { echo "stubborn: the report misses the reason" >&2; exit 1; }
 echo "Reports are in $reports"

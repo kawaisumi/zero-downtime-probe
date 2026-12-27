@@ -89,6 +89,7 @@ func TestUsageErrorsSayWhatToWrite(t *testing.T) {
 		{"want a number", []string{"run", "--url", u, "--rps", "fast"}},
 		{"write --url URL", []string{"run", u}},
 		{"write --url URL", []string{"run", "HTTPS://example.com"}},
+		{"set both", []string{"run", "--url", u, "--max-second-errors", "25"}},
 		{"the word run is missing", []string{"--url", u}},
 	} {
 		var stdout, stderr bytes.Buffer

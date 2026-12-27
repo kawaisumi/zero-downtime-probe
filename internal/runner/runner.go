@@ -222,9 +222,6 @@ func waitForWarmup(warm *atomic.Int64, opts Options, wait func(time.Duration) bo
 	return true
 }
 
-// DeployAnyway is the way out when the deploy is meant to repair the service.
-const DeployAnyway = "To deploy anyway, for example to repair the service, add --warmup 0"
-
 // warmupOK checks that the service is healthy before the deploy. Without it, a
 // wrong URL would look like downtime caused by the deploy.
 func warmupOK(rec *metrics.Recorder, opts Options) bool {
@@ -233,7 +230,7 @@ func warmupOK(rec *metrics.Recorder, opts Options) bool {
 	}
 	s := rec.Summarize()
 	if s.Requests == 0 {
-		opts.Logf("no request finished during the %s warmup, so the command was not run. %s", opts.Warmup, DeployAnyway)
+		opts.Logf("no request finished during the %s warmup, so the command was not run", opts.Warmup)
 		return false
 	}
 	if s.ErrorRate() > opts.MaxErrorRate && s.OnlyDropped() {
@@ -242,8 +239,8 @@ func warmupOK(rec *metrics.Recorder, opts Options) bool {
 	}
 	if s.ErrorRate() > opts.MaxErrorRate {
 		top := s.Causes[0]
-		opts.Logf("the service is already failing before the deploy (%d of %d requests, mostly %s: %s), so the command was not run. %s",
-			s.Errors, s.Requests, top.Class, top.Detail, DeployAnyway)
+		opts.Logf("the service is already failing before the deploy (%d of %d requests, mostly %s: %s), so the command was not run",
+			s.Errors, s.Requests, top.Class, top.Detail)
 		return false
 	}
 	opts.Logf("warmup is healthy (%d requests, P99 %s), starting the command", s.Requests, gate.Millis(s.Latency.P99))

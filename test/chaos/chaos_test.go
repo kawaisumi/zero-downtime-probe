@@ -78,8 +78,12 @@ type result struct {
 		Started  bool    `json:"started"`
 		EndS     float64 `json:"end_s"`
 	} `json:"command"`
-	Hints   []string `json:"hints"`
-	Causes  []cause  `json:"causes"`
+	Hints    []string `json:"hints"`
+	FailingS int      `json:"failing_seconds"`
+	Warnings []struct {
+		Code string `json:"code"`
+	} `json:"warnings"`
+	Causes  []cause `json:"causes"`
 	Windows []struct {
 		StartS int `json:"start_s"`
 		EndS   int `json:"end_s"`
@@ -143,6 +147,15 @@ func (r result) requireOnly(t *testing.T, class string) {
 			t.Fatalf("got %s (%s), want only %s", c.Class, c.Detail, class)
 		}
 	}
+}
+
+// codes lists the warnings that programs see.
+func (r result) codes() string {
+	var out []string
+	for _, w := range r.Warnings {
+		out = append(out, w.Code)
+	}
+	return strings.Join(out, " ")
 }
 
 // requireDrops checks that the report accounts for every request that the server

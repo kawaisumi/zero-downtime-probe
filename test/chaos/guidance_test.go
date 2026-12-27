@@ -63,11 +63,20 @@ func TestDropsAfterTheCommand(t *testing.T) {
 func TestCooldownHintOnlyWhereItHelps(t *testing.T) {
 	t.Parallel()
 	needShell(t)
-	url := serve(t, ok)
+	delay := 80 * time.Millisecond // like a normal page
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		ok(w, r)
+	})
 	r := zdprobe(t, "--url", url, "--warmup", "300ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 1.1")
 	r.requireExit(t, 0)
-	if len(r.Hints) != 0 {
+	if len(r.Hints) != 0 || len(r.Warnings) != 0 {
 		t.Errorf("a clean run without Kubernetes got hints: %q", r.Hints)
+	}
+	for _, report := range []string{r.terminal, r.markdown} {
+		if !strings.Contains(report, "anything later than 0.2s after the command") {
+			t.Errorf("the report does not say where the pass ends:\n%s", report)
+		}
 	}
 	if !strings.Contains(r.terminal, "probing went on for 0.2s") {
 		t.Errorf("the report does not say how long it watched:\n%s", r.terminal)
@@ -82,6 +91,9 @@ func TestCommandThatReturnsAtOnceIsPointedOut(t *testing.T) {
 		r := zdprobe(t, "--url", serve(t, ok), "--warmup", "300ms", "--cooldown", "300ms", "--", "sh", "-c", script)
 		r.requireExit(t, 0)
 		r.requireHint(t, "Make sure that it really deployed something", true)
+		if codes := map[int]string{1: "command_very_short", 2: "command_very_short cooldown_may_be_short"}[want]; r.codes() != codes {
+			t.Errorf("%s: warnings %q, want %q", script, r.codes(), codes)
+		}
 		// One hint must not hide the other: a small rollout can be this quick.
 		r.requireHint(t, "Use --cooldown 35s", want == 2)
 		if len(r.Hints) != want {
@@ -97,8 +109,8 @@ func TestBlockedDeploySaysHowToGoOn(t *testing.T) {
 	r.requireExit(t, 4)
 	r.requireHint(t, "add --warmup 0", true)
 	r.requireHint(t, "preStop", false) // no deploy ran
-	if !strings.Contains(r.stderr, "add --warmup 0") {
-		t.Errorf("no way out on stderr:\n%s", r.stderr)
+	if n := strings.Count(r.terminal+r.stderr, "add --warmup 0"); n != 1 {
+		t.Errorf("the way out is there %d times, want once:\n%s\n%s", n, r.stderr, r.terminal)
 	}
 }
 
@@ -164,7 +176,7 @@ func TestWrongSettingsAreRecognised(t *testing.T) {
 		{status(401), "add credentials with --header"},
 		{status(403), "add --expect-status 403"},
 		{status(404), "check the path in --url"},
-		{status(500), "No request ever succeeded"},
+		{status(500), "the service behind it fails"},
 		{dead.URL, "No request ever succeeded"},
 	} {
 		r := zdprobe(t, "--url", c.url, "--duration", "300ms")
@@ -323,4 +335,40 @@ func TestUnstableServiceBeforeTheDeploy(t *testing.T) {
 	r.requireExit(t, 4)
 	r.requireHint(t, "unstable before the deploy", true)
 	r.requireHint(t, "CONN_RESET_OR_EOF: ", false)
+}
+
+// A process that exits breaks only open requests, and a fast URL has hardly any.
+func TestFastURLIsPointedOut(t *testing.T) {
+	t.Parallel()
+	needShell(t)
+	r := zdprobe(t, "--url", serve(t, ok), "--warmup", "300ms", "--cooldown", "200ms", "--", "sh", "-c", "sleep 1.1")
+	r.requireExit(t, 0)
+	if r.codes() != "few_open_requests" {
+		t.Errorf("warnings: %q", r.codes())
+	}
+	r.requireHint(t, "Probe a URL that takes as long as real traffic", true)
+}
+
+// A deploy that failed or was stopped halfway needs a next step too.
+func TestFailedCommandSaysWhatToDoNext(t *testing.T) {
+	t.Parallel()
+	needShell(t)
+	r := zdprobe(t, "--url", serve(t, ok), "--warmup", "300ms", "--", "sh", "-c", "exit 7")
+	r.requireExit(t, 3)
+	r.requireHint(t, "the service was still answering", true)
+	r.requireHint(t, "may be half done", true)
+
+	var n atomic.Int64
+	r = zdprobe(t, "--url", serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		if n.Add(1) > 8 {
+			w.WriteHeader(503)
+		}
+	}), "--warmup", "300ms", "--", "sh", "-c", "sleep 1; exit 7")
+	r.requireExit(t, 3)
+	r.requireHint(t, "the service was still answering", false)
+	r.requireHint(t, "may be half done", true)
+	r.requireHint(t, "rolling back", false) // nothing says that a new version is live
+	if r.codes() != "down_at_end" {
+		t.Errorf("warnings: %q", r.codes())
+	}
 }

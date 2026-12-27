@@ -71,20 +71,25 @@ func TestDroppedRequestsAreNotAWrongSetting(t *testing.T) {
 	}
 }
 
-// Programs and AI agents read the JSON, so the README must explain all of it.
-func TestReadmeCoversTheJSON(t *testing.T) {
-	readme, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+// Programs and AI agents read the JSON, so the reference must explain all of it.
+func TestReferenceCoversTheJSON(t *testing.T) {
+	reference, err := os.ReadFile(filepath.Join("..", "..", "docs", "reference.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, section, found := strings.Cut(string(readme), "\n## JSON report\n")
+	_, section, found := strings.Cut(string(reference), "\n## JSON report\n")
 	if !found {
-		t.Fatal("README.md has no section on the JSON report")
+		t.Fatal("docs/reference.md has no section on the JSON report")
 	}
 	section, _, _ = strings.Cut(section, "\n## ")
 	for _, v := range []Verdict{Pass, Fail, CommandFailed, WarmupFailed, Interrupted} {
 		if !strings.Contains(section, "`"+string(v)+"`") {
 			t.Errorf("the verdict %s is missing", v)
+		}
+	}
+	for _, code := range WarningCodes {
+		if !strings.Contains(section, "| `"+code+"` |") {
+			t.Errorf("the warning %s is missing", code)
 		}
 	}
 	var b strings.Builder
@@ -208,5 +213,106 @@ func TestSingleResetMayBeAnIdleClose(t *testing.T) {
 		if got := hintsFor(s, Data{Verdict: Fail}); strings.Contains(got, "idle connections") != want {
 			t.Errorf("%d resets: %q", n, got)
 		}
+	}
+}
+
+func TestLikelyCauseIsOneAndFitsTheTime(t *testing.T) {
+	cmd := &runner.Command{Name: "sh", Started: true, StartAt: 2 * time.Second, EndAt: 10 * time.Second, Watched: 9}
+	d := Data{Verdict: Fail, Warmup: time.Second, Outcome: runner.Outcome{Command: cmd}}
+	for _, c := range []struct {
+		name  string
+		at    int
+		after probe.Class
+		late  bool
+	}{
+		{"during the deploy", 5, probe.OK, false},
+		{"just after it", 12, probe.OK, false},
+		{"long after it", 25, probe.OK, true},
+		{"long after it, and it stays down", 39, probe.ConnReset, false}, // the new version died
+	} {
+		var all []probe.Result
+		for sec := range 40 {
+			all = append(all, each(sec, 20, probe.OK)...)
+		}
+		all = append(all, each(c.at, 9, probe.ConnReset)...)
+		all = append(all, each(c.at, 4, probe.TCPDialErr)...)
+		all = append(all, each(40, 20, c.after)...)
+		got := hintsFor(run(all...), d)
+		if strings.Contains(got, "ignored SIGTERM") != c.late || strings.Contains(got, "exits at once") == c.late {
+			t.Errorf("%s: %s", c.name, got)
+		}
+		if strings.Contains(got, "TCP_DIAL_ERR") {
+			t.Errorf("%s: more than one cause: %s", c.name, got)
+		}
+	}
+}
+
+func TestOneLinePerKindOfFailure(t *testing.T) {
+	var rec metrics.Recorder
+	for i, n := range []int{3, 4, 5} {
+		for range n {
+			rec.Add(probe.Result{
+				Class:  []probe.Class{probe.TCPDialErr, probe.TCPDialErr, probe.Timeout}[i],
+				Mode:   []probe.Mode{probe.Fresh, probe.Keepalive, probe.Fresh}[i],
+				Detail: []string{"refused", "refused", "slow"}[i],
+			})
+		}
+	}
+	want := "7 × TCP_DIAL_ERR (refused, keepalive and fresh); 5 × TIMEOUT (slow, fresh)"
+	if got := causeList(rec.Summarize().Causes); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestFailingSecondsAndTheCutLastOne(t *testing.T) {
+	s := run(slices.Concat(each(0, 5, probe.HTTP5xx), each(1, 5, probe.OK), each(2, 1, probe.HTTP5xx), each(2, 4, probe.OK))...)
+	d := Data{Verdict: Fail, Outcome: runner.Outcome{Summary: s, Elapsed: 2300 * time.Millisecond}}
+	if got := d.downtimeNote(); got != "2 of 3 seconds had failed requests." {
+		t.Error(got)
+	}
+	if got, _ := d.span(s.Windows[0]); got != "0s–2.3s" {
+		t.Errorf("window: %s", got)
+	}
+	d.Outcome.Elapsed = 5 * time.Second
+	if got, _ := d.span(s.Windows[0]); got != "0s–3s" {
+		t.Errorf("window: %s", got)
+	}
+}
+
+// Advice on what a pass may have missed only distracts from a result that is not one.
+func TestPassReservationsStayOnPasses(t *testing.T) {
+	r := each(0, 9, probe.OK)
+	for i := range r {
+		r[i].Latency = 2 * time.Second
+	}
+	s := run(r...)
+	cmd := &runner.Command{Name: "sh", Started: true, EndAt: 2 * time.Second, Watched: 9}
+	d := Data{Verdict: Pass, Warmup: time.Second, Outcome: runner.Outcome{Command: cmd}}
+	d.Config.RPS = 0.5
+	if got := hintsFor(s, d); !strings.Contains(got, "slowest request") || !strings.Contains(got, "can go unnoticed") {
+		t.Errorf("pass: %s", got)
+	}
+	if d.notSeen() == "" {
+		t.Error("a pass does not say what it has not seen")
+	}
+	d.Verdict = Fail
+	if got := hintsFor(s, d); strings.Contains(got, "slowest request") || strings.Contains(got, "can go unnoticed") {
+		t.Errorf("fail: %s", got)
+	}
+	if got := d.notSeen(); got != "" {
+		t.Errorf("fail: not seen %s", got)
+	}
+}
+
+func TestInterruptedDeployMayBeHalfDone(t *testing.T) {
+	cmd := &runner.Command{Name: "sh", Started: true, ExitCode: 130, Watched: 9}
+	d := Data{Verdict: Interrupted, Warmup: time.Second, Outcome: runner.Outcome{Command: cmd}}
+	s := run(each(0, 9, probe.OK)...)
+	if got := hintsFor(s, d); !strings.Contains(got, "may be half done") {
+		t.Errorf("command cut off: %s", got)
+	}
+	cmd.ExitCode = 0
+	if got := hintsFor(s, d); strings.Contains(got, "half done") {
+		t.Errorf("command was finished: %s", got)
 	}
 }

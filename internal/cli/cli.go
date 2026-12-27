@@ -46,10 +46,12 @@ Usage:
   zdprobe version
 
 Examples:
-  zdprobe run --url https://api.example.com/health -- ./deploy.sh
-  zdprobe run --url https://api.example.com/health --cooldown 35s -- \
+  zdprobe run --url https://api.example.com/products -- ./deploy.sh
+  zdprobe run --url https://api.example.com/products --cooldown 35s -- \
     sh -c 'kubectl apply -f k8s/ && kubectl rollout status deploy/web --timeout=5m'
-  zdprobe run --url https://api.example.com/health --duration 90s --max-second-p99 1s
+  zdprobe run --url https://api.example.com/products --duration 90s --max-second-p99 1s
+
+Probe a normal page. One that answers at once, such as /health, hides failures.
 
 Exit codes:
   0  every limit was met
@@ -310,7 +312,7 @@ func flags(raw *rawFlags) *flag.FlagSet {
 	fs.DurationVar(&raw.cooldown, "cooldown", 10*time.Second, "how long to keep probing after COMMAND succeeds")
 	fs.StringVar(&raw.errorRate, "max-error-rate", "0", "highest share of failed requests, as a `percentage` such as 0.1%")
 	fs.DurationVar(&raw.maxP99, "max-p99", 0, "highest P99 latency over the whole run")
-	fs.IntVar(&raw.maxSecondErrors, "max-second-errors", 0, "highest number of failed requests in any one second")
+	fs.IntVar(&raw.maxSecondErrors, "max-second-errors", 0, "highest number of failed requests in any one second; needs --max-error-rate too")
 	fs.DurationVar(&raw.maxSecondP99, "max-second-p99", 0, "highest P99 latency in any one second; catches short spikes that a long run dilutes")
 	fs.StringVar(&raw.reportMD, "report-md", "", "write a Markdown report to `file`, or - for stdout")
 	fs.StringVar(&raw.reportJSON, "report-json", "", "write a JSON report to `file`, or - for stdout")
@@ -441,6 +443,9 @@ func parse(args []string) (config, error) {
 	if set["max-second-errors"] {
 		if raw.maxSecondErrors < 0 {
 			return cfg, errors.New("--max-second-errors cannot be negative")
+		}
+		if raw.maxSecondErrors > 0 && cfg.limits.MaxErrorRate == 0 {
+			return cfg, errors.New("--max-second-errors allows nothing while --max-error-rate is 0, because every limit must hold; set both, for example --max-error-rate 10% --max-second-errors 25")
 		}
 		cfg.limits.MaxSecondErrors = &raw.maxSecondErrors
 	}

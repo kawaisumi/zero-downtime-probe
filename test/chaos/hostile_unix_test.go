@@ -359,6 +359,11 @@ func TestActionInputsAreNotRunAsCode(t *testing.T) {
 			if code := cmd.ProcessState.ExitCode(); in.exit >= 0 && code != in.exit {
 				t.Errorf("exit code = %d, want %d\n%s", code, in.exit, out)
 			}
+			// The page that people look at first must not stay empty.
+			summary, _ := os.ReadFile(filepath.Join(dir, "summary"))
+			if in.exit == 2 && !strings.Contains(string(summary), "NOT RUN") {
+				t.Errorf("the summary does not say that nothing ran: %q", summary)
+			}
 			if _, err := os.Stat(filepath.Join(dir, "pwned")); err == nil {
 				t.Error("an input ran as code")
 			}

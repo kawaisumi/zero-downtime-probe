@@ -87,15 +87,54 @@ const quickCommand = time.Second
 // gracePeriod is the default time that Kubernetes gives an old pod to exit.
 const gracePeriod = 30 * time.Second
 
-// hints explains the failures, or warns about what a pass may have missed.
+// lateDrop is how long after the command failures no longer belong to the switch
+// itself, but to an old process that was slow to go away.
+const lateDrop = 5 * time.Second
+
+// fewOpen is how many requests should at least be open at any moment. A process
+// that exits breaks only the requests that it is working on, so with fewer than
+// this, it can go away without breaking any.
+const fewOpen = 0.5
+
+// Warning codes are a public interface: programs match on them.
+const (
+	warnNothingWatched = "nothing_watched"
+	warnVeryShort      = "command_very_short"
+	warnCooldown       = "cooldown_may_be_short"
+	warnFewOpen        = "few_open_requests"
+	warnLowRate        = "low_rate"
+	warnSlow           = "slow_requests"
+	warnDownAtEnd      = "down_at_end"
+	warnFailingAtEnd   = "failing_at_end"
+	warnUnknownAtEnd   = "unknown_at_end"
+)
+
+// WarningCodes lists every code that a report can have.
+var WarningCodes = []string{warnNothingWatched, warnVeryShort, warnCooldown, warnFewOpen, warnLowRate, warnSlow, warnDownAtEnd, warnFailingAtEnd, warnUnknownAtEnd}
+
+// advice is one sentence or two for people. With a code, it is also a warning that
+// programs can act on: the result may not mean what it seems to.
+type advice struct{ code, text string }
+
 func (d Data) hints() []string {
-	s, cmd := d.Outcome.Summary, d.Outcome.Command
 	var out []string
-	add := func(s string) {
-		if !slices.Contains(out, s) {
-			out = append(out, s)
-		}
+	for _, a := range d.advice() {
+		out = append(out, a.text)
 	}
+	return out
+}
+
+// advice explains the failures, or warns about what a pass may have missed.
+func (d Data) advice() []advice {
+	s, cmd := d.Outcome.Summary, d.Outcome.Command
+	var out []advice
+	add := func(text string) { out = append(out, advice{text: text}) }
+	warn := func(code, format string, args ...any) {
+		out = append(out, advice{code, fmt.Sprintf(format, args...)})
+	}
+	state, last := ending(s.Seconds)
+	succeeded := cmd != nil && cmd.Started && !cmd.Failed()
+
 	// Without a deploy, or when nothing ever worked, a deploy is not the reason.
 	neverWorked := s.Requests > 0 && s.Errors == s.Requests && !s.OnlyDropped()
 	if neverWorked {
@@ -105,83 +144,105 @@ func (d Data) hints() []string {
 		if !neverWorked {
 			add("The service was unstable before the deploy, so look for the reason there.")
 		}
-		add("The command was not run. " + runner.DeployAnyway + ". Failures from before the repair then still count, so expect a FAIL.")
+		add("The command was not run. To deploy anyway, for example to repair the service, add --warmup 0. Failures from before the repair then still count, so expect a FAIL.")
 	}
 	// A deploy that repairs the service did not cause the failures before it.
 	repair := cmd != nil && d.Warmup == 0 && !neverWorked && len(s.Windows) > 0 && s.Windows[0].From == 0 && !s.OnlyDropped()
 	if repair {
 		add("Requests failed from the very start, so these failures may be older than the deploy.")
 	}
-	for _, c := range s.Causes {
-		if c.Class != probe.Dropped && (neverWorked || d.Verdict == WarmupFailed || repair && len(s.Windows) == 1) {
-			continue
-		}
-		switch c.Class {
-		case probe.ConnReset:
-			if s.Errors <= 2 && c.Mode == probe.Keepalive {
-				add("CONN_RESET_OR_EOF: the server closed a reused connection just as a request was sent. That happens when a process exits without finishing its requests, but now and then also when the server closes idle connections. If it happens without a deploy too, allow a small --max-error-rate.")
-				continue
-			}
-			add("CONN_RESET_OR_EOF: the server closed connections that still had requests on them, as a process does when it exits at once. Finish open requests on SIGTERM. On Kubernetes, also add a preStop sleep, so that traffic moves away first.")
-		case probe.TCPDialErr:
-			add("TCP_DIAL_ERR: nothing was listening. Usually the old process stopped before the new one accepted connections. Start the new one first, and stop the old one once traffic has moved. On Kubernetes, check the readiness probe, and add a preStop sleep so that endpoints update before the process exits.")
-		case probe.HTTP5xx:
-			if c.Detail == "HTTP 502" || c.Detail == "HTTP 503" || c.Detail == "HTTP 504" {
-				add(strings.TrimPrefix(c.Detail, "HTTP ") + ": a load balancer or ingress usually sends this when it has no healthy backend, or when a backend dropped its connection.")
-			}
-		case probe.Timeout:
-			if c.Detail == "while connecting" {
-				add("TIMEOUT while connecting: traffic went to an address that no longer answers, such as a removed server or pod. Move traffic away before removing it. On Kubernetes, add a preStop sleep so that endpoints update before the pod goes away.")
-				continue
-			}
-			add("TIMEOUT: requests hung. The new version may get traffic before it can serve, or the old one may have gone without closing its connections.")
-		case probe.Dropped:
-			add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps, raise its limits (ulimit -n), or use a larger runner.")
+	if !neverWorked && d.Verdict != WarmupFailed && !(repair && len(s.Windows) == 1) {
+		late := succeeded && state != endDown && len(s.Windows) > 0 && time.Duration(s.Windows[0].From)*time.Second >= cmd.EndAt+lateDrop
+		if text := likelyCause(s, late); text != "" {
+			add(text)
 		}
 	}
-	timedOut := slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class == probe.Timeout })
-	if !timedOut && s.Latency.Max >= slowNote && d.stallUnseen() {
-		add(fmt.Sprintf("The slowest request took %s, and no limit covers short stalls. Add --max-second-p99 to fail on them.", gate.Millis(s.Latency.Max)))
+	if slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class == probe.Dropped }) {
+		add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps, raise its limits (ulimit -n), or use a larger runner.")
 	}
-	if d.Verdict == Pass && d.Config.RPS > 0 && d.Config.RPS < 1 {
-		add(fmt.Sprintf("At %g requests/s, an interruption shorter than %.0fs can go unnoticed. Raise --rps.", d.Config.RPS, 1/d.Config.RPS))
-	}
-	state, last := ending(s.Seconds)
-	succeeded := cmd != nil && cmd.Started && !cmd.Failed()
-	if (d.Verdict == Pass || d.Verdict == Fail) && !neverWorked {
+
+	if d.Verdict != WarmupFailed && d.Verdict != Interrupted && !neverWorked {
 		switch state {
 		case endDown:
-			h := fmt.Sprintf("Every request in the last %ds failed, so the service may still be down.", last)
+			text := "Every request in the last %ds failed, so the service may still be down."
 			if succeeded {
-				h += " The command succeeded, so the new version may be broken: check it, and consider rolling back."
+				text += " The command succeeded, so the new version may be broken: check it, and consider rolling back."
 			}
-			add(h)
+			warn(warnDownAtEnd, text, last)
 		case endFailing:
-			add(fmt.Sprintf("Some requests still failed in the last %ds, so the problem may not be over. Check the service.", last))
+			warn(warnFailingAtEnd, "Some requests still failed in the last %ds, so the problem may not be over. Check the service.", last)
 		case endUnknown:
-			add("When probing ended, this machine could not send requests, so nothing is known about the service at that time. Check it yourself.")
+			warn(warnUnknownAtEnd, "When probing ended, this machine could not send requests, so nothing is known about the service at that time. Check it yourself.")
 		}
 	}
-	if cmd != nil && cmd.Failed() && cmd.ExitCode == 1 && strings.TrimSuffix(cmd.Name, ".exe") == "zdprobe" {
+
+	switch {
+	case d.Verdict == CommandFailed && cmd.StartError != "":
+	case d.Verdict == CommandFailed && cmd.ExitCode == 1 && strings.TrimSuffix(cmd.Name, ".exe") == "zdprobe":
 		add("The inner zdprobe found failures, but the command inside it succeeded, so the new version is probably live. Do not deploy again because of this result.")
+	case d.Verdict == CommandFailed && s.Requests > 0 && s.Errors == 0:
+		add("No request failed until probing ended, so the service was still answering. The deploy may be half done: check its state, and then repair it or roll back.")
+	case d.Verdict == CommandFailed:
+		add("The deploy may be half done: check its state, and then repair it or roll back.")
+	case d.Verdict == Interrupted && cmd != nil && cmd.Started && cmd.Failed():
+		add("The command was interrupted, so the deploy may be half done: check its state.")
+	case d.Verdict == Fail && succeeded && !neverWorked && state != endDown:
+		add("The command itself succeeded, so the new version is probably live. Do not deploy again because of this result: that repairs nothing, and can drop requests again.")
 	}
-	if succeeded {
-		took := cmd.EndAt - cmd.StartAt
-		if cmd.Watched == 0 {
-			add("No request was sent after the command started, so this run saw nothing of the deploy. Raise --rps or --cooldown.")
-		}
-		if d.Verdict == Fail && !neverWorked && state != endDown {
-			add("The command itself succeeded, so the new version is probably live. Do not deploy again because of this result: that repairs nothing, and can drop requests again.")
-		}
-		// Both may apply: a quick command does not make the old pods go away.
-		if d.Verdict == Pass && took < quickCommand {
-			add(fmt.Sprintf("The command took only %.1fs. Make sure that it really deployed something, and that it waits until the deploy is done, as kubectl rollout status does. Otherwise this pass proves nothing.", took.Seconds()))
-		}
-		if d.Verdict == Pass && d.Kubernetes && d.Cooldown <= gracePeriod {
-			add(fmt.Sprintf("Probing stopped %gs after the command, but old pods may live for another 30s and drop connections when they are killed. Use --cooldown 35s, or more if terminationGracePeriodSeconds is above 30.", d.Cooldown.Seconds()))
-		}
+	if succeeded && cmd.Watched == 0 {
+		warn(warnNothingWatched, "No request was sent after the command started, so this run saw nothing of the deploy. Raise --rps or --cooldown.")
+	}
+	if d.Verdict != Pass {
+		return out
+	}
+
+	// The rest is about what a pass may have missed. Several can apply: a quick
+	// command, for example, does not make the old pods go away.
+	if s.Latency.Max >= slowNote && d.stallUnseen() {
+		warn(warnSlow, "The slowest request took %s, and no limit covers short stalls. Add --max-second-p99 to fail on them.", gate.Millis(s.Latency.Max))
+	}
+	if d.Config.RPS > 0 && d.Config.RPS < 1 {
+		warn(warnLowRate, "At %g requests/s, an interruption shorter than %.0fs can go unnoticed. Raise --rps.", d.Config.RPS, 1/d.Config.RPS)
+	}
+	if !succeeded {
+		return out
+	}
+	took := cmd.EndAt - cmd.StartAt
+	if took < quickCommand {
+		warn(warnVeryShort, "The command took only %.1fs. Make sure that it really deployed something, and that it waits until the deploy is done, as kubectl rollout status does. Otherwise this pass proves nothing.", took.Seconds())
+	}
+	if d.Kubernetes && d.Cooldown <= gracePeriod {
+		warn(warnCooldown, "Old pods may live for up to 30s after the command, and drop connections when they are killed. Use --cooldown 35s, or more if terminationGracePeriodSeconds is above 30.")
+	}
+	if open := d.Config.RPS * s.Latency.P50.Seconds(); s.Latency.Samples > 0 && open < fewOpen && took >= quickCommand {
+		warn(warnFewOpen, "The URL answers so fast (P50 %s) that most of the time no request was open. A process that exits breaks only open requests, so users of slower pages may see failures that this run missed. Probe a URL that takes as long as real traffic, or raise --rps.", gate.Millis(s.Latency.P50))
 	}
 	return out
+}
+
+// likelyCause explains the most frequent failure and what to do about it. The
+// others mostly have the same reason, and a list of advice does not get read.
+func likelyCause(s metrics.Summary, late bool) string {
+	for _, c := range merged(s.Causes) {
+		dropped := c.class == probe.ConnReset || c.class == probe.TCPDialErr || c.class == probe.Timeout
+		switch {
+		case late && dropped:
+			return fmt.Sprintf("%s: this began long after the command had finished. An old process may have ignored SIGTERM until it was killed. Make it finish its requests and exit on SIGTERM.", c.class)
+		case c.class == probe.ConnReset && s.Errors <= 2 && c.modes == string(probe.Keepalive):
+			return "CONN_RESET_OR_EOF: the server closed a reused connection just as a request was sent. That happens when a process exits without finishing its requests, but now and then also when the server closes idle connections. If it happens without a deploy too, allow a small --max-error-rate."
+		case c.class == probe.ConnReset:
+			return "CONN_RESET_OR_EOF: the server closed connections that still had requests on them, as a process does when it exits at once. Finish open requests on SIGTERM. On Kubernetes, also add a preStop sleep, so that traffic moves away first."
+		case c.class == probe.TCPDialErr:
+			return "TCP_DIAL_ERR: nothing was listening. Usually the old process stopped before the new one accepted connections. Start the new one first, and stop the old one once traffic has moved. On Kubernetes, check the readiness probe, and add a preStop sleep so that endpoints update before the process exits."
+		case c.class == probe.Timeout && c.detail == "while connecting":
+			return "TIMEOUT while connecting: traffic went to an address that no longer answers, such as a removed server or pod. Move traffic away before removing it. On Kubernetes, add a preStop sleep so that endpoints update before the pod goes away."
+		case c.class == probe.Timeout:
+			return "TIMEOUT: requests hung. The new version may get traffic before it can serve, or the old one may have gone without closing its connections."
+		case c.detail == "HTTP 502" || c.detail == "HTTP 503" || c.detail == "HTTP 504":
+			return strings.TrimPrefix(c.detail, "HTTP ") + ": a load balancer or ingress usually sends this when it has no healthy backend, or when a backend dropped its connection."
+		}
+	}
+	return ""
 }
 
 // stallUnseen reports whether a short stall can pass the latency limits. A limit
@@ -237,11 +298,14 @@ func ending(seconds []metrics.Second) (state endState, last int) {
 func neverWorkedHint(causes []metrics.Cause) string {
 	first := causes[0]
 	for _, c := range causes {
-		if c.Class != probe.AssertionFail || c.Detail != first.Detail {
+		if c.Class != first.Class || c.Detail != first.Detail || c.Class != probe.AssertionFail && c.Class != probe.HTTP5xx {
 			return "No request ever succeeded. Check --url, and that the service is running and can be reached from this machine."
 		}
 	}
 	code := strings.TrimPrefix(first.Detail, "HTTP ")
+	if first.Class == probe.HTTP5xx {
+		return fmt.Sprintf("Every request got HTTP %s. The address answers, but the service behind it fails: check its logs, and the path in --url.", code)
+	}
 	fix := "check the path in --url and --method"
 	switch {
 	case code == "401" || code == "403":
@@ -279,15 +343,60 @@ func retryNote(s metrics.Summary) string {
 // in second 34 read as 34s–35s.
 func (d Data) span(w metrics.Window) (offsets, clock string) {
 	from := d.Outcome.Start.Add(time.Duration(w.From) * time.Second)
-	to := d.Outcome.Start.Add(time.Duration(w.To+1) * time.Second)
-	return fmt.Sprintf("%ds–%ds", w.From, w.To+1), from.Format("15:04:05") + "–" + to.Format("15:04:05 MST")
+	// The last second may be cut short.
+	end := time.Duration(w.To+1) * time.Second
+	if e := d.Outcome.Elapsed.Truncate(100 * time.Millisecond); e > time.Duration(w.To)*time.Second {
+		end = min(end, e)
+	}
+	to := d.Outcome.Start.Add(end)
+	return fmt.Sprintf("%ds–%gs", w.From, end.Seconds()), from.Format("15:04:05") + "–" + to.Format("15:04:05 MST")
+}
+
+// mergedCause is one kind of failure on either kind of connection. For people, who
+// need no second line for the same thing. JSON keeps them apart.
+type mergedCause struct {
+	class  probe.Class
+	detail string
+	modes  string
+	count  int
+}
+
+func merged(causes []metrics.Cause) []mergedCause {
+	var out []mergedCause
+	for _, c := range causes {
+		i := slices.IndexFunc(out, func(m mergedCause) bool { return m.class == c.Class && m.detail == c.Detail })
+		if i < 0 {
+			out = append(out, mergedCause{c.Class, c.Detail, string(c.Mode), c.Count})
+			continue
+		}
+		out[i].modes += " and " + string(c.Mode)
+		out[i].count += c.Count
+	}
+	slices.SortStableFunc(out, func(a, b mergedCause) int { return b.count - a.count })
+	return out
+}
+
+// failingSeconds is how many seconds of the run had a failure.
+func failingSeconds(s metrics.Summary) int {
+	n := 0
+	for _, sec := range s.Seconds {
+		if sec.Errors > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func (d Data) downtimeNote() string {
+	s := d.Outcome.Summary
+	return fmt.Sprintf("%d of %d seconds had failed requests.", failingSeconds(s), len(s.Seconds))
 }
 
 func causeList(causes []metrics.Cause) string {
 	var parts []string
-	shown, more := capped(causes, maxCauses)
+	shown, more := capped(merged(causes), maxCauses)
 	for _, c := range shown {
-		parts = append(parts, fmt.Sprintf("%d × %s (%s, %s)", c.Count, c.Class, c.Detail, c.Mode))
+		parts = append(parts, fmt.Sprintf("%d × %s (%s, %s)", c.count, c.class, c.detail, c.modes))
 	}
 	if more > 0 {
 		parts = append(parts, fmt.Sprintf("and %d other kinds", more))
@@ -321,6 +430,15 @@ func (d Data) phases() string {
 	return s
 }
 
+// notSeen says where the promise of a pass ends. Whether the deploy leaves old
+// processes behind is unknown, so this is always there, and it is not a warning.
+func (d Data) notSeen() string {
+	if c := d.Outcome.Command; d.Verdict != Pass || c == nil {
+		return ""
+	}
+	return fmt.Sprintf("anything later than %gs after the command, such as an old process that is killed late", d.Cooldown.Seconds())
+}
+
 // Terminal writes the summary for people at a terminal or reading a CI log.
 func Terminal(w io.Writer, d Data) error {
 	s := d.Outcome.Summary
@@ -331,6 +449,9 @@ func Terminal(w io.Writer, d Data) error {
 	fmt.Fprintf(tw, "  Probed\t%.1fs at %g requests/s\n", d.Outcome.Elapsed.Seconds(), d.Config.RPS)
 	if p := d.phases(); p != "" {
 		fmt.Fprintf(tw, "  Command\t%s\n", p)
+	}
+	if n := d.notSeen(); n != "" {
+		fmt.Fprintf(tw, "  Not seen\t%s\n", n)
 	}
 	if s.Latency.Samples > 0 {
 		fmt.Fprintf(tw, "  Latency\tP50 %s, P95 %s, P99 %s, max %s\n", gate.Millis(s.Latency.P50), gate.Millis(s.Latency.P95), gate.Millis(s.Latency.P99), gate.Millis(s.Latency.Max))
@@ -358,6 +479,7 @@ func Terminal(w io.Writer, d Data) error {
 		if more > 0 {
 			fmt.Fprintf(&b, "  and %d more periods, all listed in the JSON report\n", more)
 		}
+		fmt.Fprintf(&b, "  %s\n", d.downtimeNote())
 		if n := retryNote(s); n != "" {
 			fmt.Fprintf(&b, "  %s\n", n)
 		}
@@ -382,6 +504,9 @@ func Markdown(w io.Writer, d Data) error {
 	if p := d.phases(); p != "" {
 		fmt.Fprintf(&b, " %s.", md(p))
 	}
+	if n := d.notSeen(); n != "" {
+		fmt.Fprintf(&b, " Not seen: %s.", n)
+	}
 	b.WriteString("\n")
 
 	if len(d.Checks) > 0 {
@@ -402,9 +527,9 @@ func Markdown(w io.Writer, d Data) error {
 		for _, win := range windows {
 			offsets, clock := d.span(win)
 			var parts []string
-			causes, more := capped(win.Causes, maxCauses)
+			causes, more := capped(merged(win.Causes), maxCauses)
 			for _, c := range causes {
-				parts = append(parts, fmt.Sprintf("%d × %s %s, %s", c.Count, code(string(c.Class)), md(c.Detail), c.Mode))
+				parts = append(parts, fmt.Sprintf("%d × %s %s, %s", c.count, code(string(c.class)), md(c.detail), c.modes))
 			}
 			if more > 0 {
 				parts = append(parts, fmt.Sprintf("and %d other kinds", more))
@@ -414,6 +539,7 @@ func Markdown(w io.Writer, d Data) error {
 		if moreWindows > 0 {
 			fmt.Fprintf(&b, "\nAnd %d more periods, all listed in the JSON report.\n", moreWindows)
 		}
+		fmt.Fprintf(&b, "\n%s\n", d.downtimeNote())
 		if n := retryNote(s); n != "" {
 			fmt.Fprintf(&b, "\n%s\n", n)
 		}
@@ -456,26 +582,33 @@ func code(s string) string {
 // The JSON types are a public interface. Add fields freely, but raise
 // schema_version before renaming, removing or changing one.
 type jsonReport struct {
-	SchemaVersion int          `json:"schema_version"`
-	Tool          string       `json:"tool"`
-	Version       string       `json:"version"`
-	Verdict       Verdict      `json:"verdict"`
-	ExitCode      int          `json:"exit_code"`
-	Summary       string       `json:"summary"`
-	Target        jsonTarget   `json:"target"`
-	StartedAt     time.Time    `json:"started_at"`
-	DurationS     float64      `json:"duration_s"`
-	Command       *jsonCommand `json:"command"`
-	Requests      int          `json:"requests"`
-	Errors        int          `json:"errors"`
-	ErrorRate     float64      `json:"error_rate"`
-	HiddenRetries int          `json:"hidden_retries"`
-	LatencyMS     *jsonLatency `json:"latency_ms"`
-	Limits        []jsonCheck  `json:"limits"`
-	Causes        []jsonCause  `json:"causes"`
-	Windows       []jsonWindow `json:"error_windows"`
-	Seconds       []jsonSecond `json:"seconds"`
-	Hints         []string     `json:"hints"`
+	SchemaVersion int           `json:"schema_version"`
+	Tool          string        `json:"tool"`
+	Version       string        `json:"version"`
+	Verdict       Verdict       `json:"verdict"`
+	ExitCode      int           `json:"exit_code"`
+	Summary       string        `json:"summary"`
+	Target        jsonTarget    `json:"target"`
+	StartedAt     time.Time     `json:"started_at"`
+	DurationS     float64       `json:"duration_s"`
+	Command       *jsonCommand  `json:"command"`
+	Requests      int           `json:"requests"`
+	Errors        int           `json:"errors"`
+	ErrorRate     float64       `json:"error_rate"`
+	HiddenRetries int           `json:"hidden_retries"`
+	LatencyMS     *jsonLatency  `json:"latency_ms"`
+	Limits        []jsonCheck   `json:"limits"`
+	Causes        []jsonCause   `json:"causes"`
+	Windows       []jsonWindow  `json:"error_windows"`
+	Seconds       []jsonSecond  `json:"seconds"`
+	FailingS      int           `json:"failing_seconds"`
+	Warnings      []jsonWarning `json:"warnings"`
+	Hints         []string      `json:"hints"`
+}
+
+type jsonWarning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type jsonTarget struct {
@@ -552,6 +685,12 @@ func JSON(w io.Writer, d Data) error {
 		StartedAt: o.Start.UTC(), DurationS: o.Elapsed.Seconds(),
 		Requests: s.Requests, Errors: s.Errors, ErrorRate: s.ErrorRate(), HiddenRetries: s.Hidden,
 		Limits: []jsonCheck{}, Causes: jsonCauses(s.Causes), Windows: []jsonWindow{}, Seconds: []jsonSecond{}, Hints: append([]string{}, d.hints()...),
+	}
+	r.FailingS, r.Warnings = failingSeconds(s), []jsonWarning{}
+	for _, a := range d.advice() {
+		if a.code != "" {
+			r.Warnings = append(r.Warnings, jsonWarning{a.code, a.text})
+		}
 	}
 	if c := o.Command; c != nil {
 		r.Command = &jsonCommand{Name: c.Name, Started: c.Started, StartS: c.StartAt.Seconds(), EndS: c.EndAt.Seconds()}

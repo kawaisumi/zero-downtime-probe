@@ -1,6 +1,7 @@
 # Working on zero-downtime-probe
 
-The command is `zdprobe`. `README.md` describes its behavior.
+The command is `zdprobe`. `README.md` and `docs/reference.md` describe its
+behavior.
 
 ## Before you call a change done
 
@@ -69,6 +70,9 @@ them on every push and pull request.
 - A pass is a promise. When a run cannot have seen everything, the report must say
   so, and a hint that is always there is not read. Add each new case to
   `test/chaos/guidance_test.go`, with one where the hint must stay away.
+- What a program should act on needs a code in `WarningCodes` and in
+  `docs/reference.md`, not only a sentence. Codes are public. Text may change.
+- Give one likely cause and one next step. Each new hint must say what it replaces.
 - `DROPPED` says nothing about the service. Leave it out before judging the service
   or advising anything, above all a rollback. `TestEnding` and
   `TestBrokenProberDoesNotBlameTheService`.
@@ -88,7 +92,8 @@ them on every push and pull request.
 
 ## Compatibility
 
-Exit codes, flag names, failure class names and the JSON schema are public.
+Exit codes, flag names, failure class names, warning codes and the JSON schema are
+public.
 Raise `schema_version` for any breaking change to the JSON.
 
 The program has no dependencies outside the standard library, and should keep it

@@ -13,11 +13,17 @@
   second signal, the command gets 2 more seconds instead of none.
 - Problems of the probing machine are no longer blamed on the service.
 - A stuck reader of stderr no longer keeps a signal from ending the run.
+- JSON: `warnings` with stable codes for programs, and `failing_seconds`.
+- Every pass says when probing stopped. New warning for URLs that answer so fast that
+  a process can exit without breaking a request.
+- One likely cause instead of a list, also for old processes that are killed late. A
+  failed or interrupted command gets a next step.
+- `--max-second-errors` without `--max-error-rate` is an error, since it had no effect.
+- The Action's summary page says when wrong inputs kept `zdprobe` from running.
 - One line on stderr when probing starts, and one at the first failure.
 - Errors about flags show the right form. `--method post` works.
 - `--duration 30s` no longer sends one request in second 31.
-- README: Kubernetes cooldown, use without Kubernetes, the JSON report, and a
-  comparison with other tools.
+- Shorter README, with the details in `docs/reference.md`.
 
 ## v0.1.0
 

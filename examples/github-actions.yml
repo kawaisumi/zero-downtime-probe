@@ -12,7 +12,7 @@ jobs:
       # Set up kubectl access to your cluster here.
       - uses: kawaisumi/zero-downtime-probe@v0.1.0
         with:
-          url: https://api.example.com/health
+          url: https://api.example.com/products
           command: |
             kubectl apply -f k8s/
             kubectl rollout status deploy/web --timeout=5m
