@@ -70,6 +70,9 @@ zdprobe run --url https://example.com/products --max-second-p99 1s -- ./deploy.s
       --max-second-p99=1s
 ```
 
+The action needs Go. GitHub's Linux and Windows runners come with it. On macOS and on
+your own runners, add `actions/setup-go` before this step.
+
 There are full examples for [GitHub Actions](examples/github-actions.yml) and
 [GitLab CI](examples/gitlab-ci.yml).
 

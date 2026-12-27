@@ -25,7 +25,7 @@ runs:
   using: composite
   steps:
     # Built from this checkout, so pinning the action to a commit pins the code
-    # that runs. GitHub's own runners come with Go.
+    # that runs. GitHub's Linux and Windows runners come with Go, those for macOS do not.
     - name: Build zdprobe
       shell: bash
       env:

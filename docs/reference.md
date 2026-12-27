@@ -125,10 +125,10 @@ against a service that hangs. It closes every connection when it ends.
 When the machine that runs `zdprobe` was paused, up to one second of overdue requests
 goes out at once. Older ones are skipped and reported as `DROPPED`.
 
-It reads at most 1 MB of each answer and then closes the connection. A little more can
-already be on its way. So the traffic is at most about `--rps` × the size of your page,
-or × 1 MB for larger ones: 20 MB per second with the defaults. Choose a small page, and
-raise `--rps` only as far as your service can take.
+It reads at most 1 MB of each answer and then closes the connection. On a fast
+link, 1 to 2 MB more can already be on its way. So the traffic is about `--rps` × the size
+of your page, and for pages over 1 MB at most about `--rps` × 3 MB: 60 MB per second with
+the defaults. Choose a small page, and raise `--rps` only as far as your service can take.
 
 ## Limitations
 
