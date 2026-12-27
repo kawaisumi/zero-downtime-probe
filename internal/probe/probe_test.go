@@ -267,6 +267,18 @@ func TestCloseRace(t *testing.T) {
 	}
 }
 
+// On a coarse clock, as on Windows, a short trip can measure as 0, and the next one
+// as 15 ms. The 0 must not be taken for "nothing measured yet".
+func TestRoundTripKeepsZero(t *testing.T) {
+	var r roundTrip
+	for _, ms := range []time.Duration{15, 0, 15, 15} {
+		r.add(ms*time.Millisecond, true)
+	}
+	if got := r.get(); got != 0 {
+		t.Errorf("got %s, want 0", got)
+	}
+}
+
 // A single slow start must not look like a slow network.
 func TestRoundTripNeedsSeveralSamples(t *testing.T) {
 	var r roundTrip

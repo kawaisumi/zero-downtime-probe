@@ -201,6 +201,7 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 type roundTrip struct {
 	mu    sync.Mutex
 	min   time.Duration
+	known bool // a min of 0 is a real one: some clocks tick only every 15 ms
 	dials int
 	delay func() // for tests: the delay that a network adds to each new connection
 }
@@ -211,15 +212,15 @@ const minDials = 3
 func (r *roundTrip) add(d time.Duration, dial bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.min == 0 || d < r.min {
-		r.min = d
+	if !r.known || d < r.min {
+		r.min, r.known = d, true
 	}
 	if dial {
 		r.dials++
 	}
 }
 
-// get returns 0 while too little is known.
+// get returns 0 while too little is known, which is too short to tell anything.
 func (r *roundTrip) get() time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -409,7 +410,7 @@ func (t *trace) sample(r *roundTrip) {
 		return
 	}
 	last := t.attempts[len(t.attempts)-1].conn
-	if sent, read := last.sentAt.Load(), last.readAt.Load(); sent > 0 && read > sent {
+	if sent, read := last.sentAt.Load(), last.readAt.Load(); sent > 0 && read >= sent {
 		r.add(time.Duration(read-sent), false)
 	}
 }

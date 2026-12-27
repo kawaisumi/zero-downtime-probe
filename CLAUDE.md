@@ -90,6 +90,8 @@ them on every push and pull request.
 - Test with a real network delay, not only on localhost. On localhost a clean shutdown
   looks clean, and over 100 ms it failed most runs. What counts as a close race must
   never excuse a request that the server got: `TestCloseRace`.
+- Clocks on Windows tick up to 15 ms apart. A measured time of 0 is a value, not
+  "nothing yet". `TestRoundTripKeepsZero`.
 - Say "not run" only when that is certain. Whoever reads it will deploy again.
   `TestActionWithoutAReport`.
 - In a cluster, a new Service port refuses connections for a moment after the
