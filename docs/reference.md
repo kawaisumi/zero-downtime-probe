@@ -26,6 +26,7 @@ warning added as an example:
   "failing_seconds": 3,
   "error_rate": 0.00998,
   "hidden_retries": 1,
+  "close_races": 0,
   "latency_ms": {"p50": 21.3, "p95": 22.1, "p99": 22.5, "max": 2001.1},
   "limits": [{"name": "error rate", "limit": "≤ 0%", "actual": "1%", "pass": false}],
   "causes": [{"class": "TIMEOUT", "detail": "while connecting", "connection_mode": "fresh", "count": 6}],
@@ -49,6 +50,8 @@ warning added as an example:
 - Times ending in `_s` are seconds since `started_at`. `end_s` of a window is exclusive.
 - `command` is null without a deploy command, and `latency_ms` is null when no
   request was measured. `command.exit_code` is null when the command never ran.
+- `hidden_retries` are errors that Go's HTTP client covered up with a second attempt.
+  `close_races` are not errors, see [close races](#close-races).
 - `failing_seconds` counts the seconds in which at least one request failed.
 - `causes` lists the most frequent first, and `class` is one from the table below.
 - `warnings` has the reasons not to take the result at face value. The codes are
@@ -65,6 +68,8 @@ warning added as an example:
 | `few_open_requests` | The URL answers so fast that a process can exit without breaking a request |
 | `low_rate` | Below one request per second, short interruptions fall between the requests |
 | `slow_requests` | A request took over 500 ms, and no limit covers short stalls |
+| `blind_spot` | This machine could not send some of the requests (`DROPPED`), so nothing is known about the service at those times |
+| `close_races` | Some requests only worked on a second attempt, see [close races](#close-races) |
 | `down_at_end` | Every request failed when probing ended |
 | `failing_at_end` | Some requests failed when probing ended |
 | `unknown_at_end` | This machine could not send requests when probing ended |
@@ -89,6 +94,23 @@ jq -e '[.warnings[].code] | any(. == "command_very_short" or . == "cooldown_may_
 | `DROPPED` | `zdprobe` could not send a request, because its own machine ran out of sockets, ports or time. The run has a blind spot |
 
 Failures are listed under the second in which the request was due.
+
+## Close races
+
+When a server closes an idle connection, even in a clean shutdown, a request may
+already be on its way to it. HTTP clients handle this by sending such a request
+again, unless it is a POST. The longer the network delay, the more often it happens.
+
+`zdprobe` counts these as `close_races` and not as errors, but only when it can tell
+that the server closed the connection before the request can have arrived: the news
+of the close came sooner than one round trip after the request was sent, and the
+second attempt worked. Everything else counts as `CONN_RESET_OR_EOF`.
+
+It cannot tell when the round trip is under 5 ms, or when a proxy or TCP load balancer
+near `zdprobe` ends the connection. Then a clean rolling update can fail with one or
+two hidden retries. To avoid close races for all your clients, let the old process
+answer with `Connection: close` for some seconds before it stops. A `preStop` sleep
+alone does not do that.
 
 ## Load on your service
 
@@ -126,6 +148,7 @@ connection when it ends. With the defaults, that is 20 requests per second and a
 - **Proxy settings are ignored**, because a proxy would hide connection failures.
 - **A pass covers one URL at a low rate.** It cannot prove that no other request
   failed. Raise `--rps` and `--connections` for services with many pods.
-- **Reused connections can break in a harmless race.** A server may close an idle
-  connection just as a request is sent. If yours does, allow a small
-  `--max-error-rate`, such as `0.1%`.
+- **Where you probe from matters.** With a longer network delay, more requests run into
+  [close races](#close-races). Behind a TCP load balancer, some count as failures.
+- **An overloaded machine can blame the service.** When the machine that runs
+  `zdprobe` is very busy, a healthy service can show `TIMEOUT` while connecting.

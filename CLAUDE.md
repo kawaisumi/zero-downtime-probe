@@ -87,6 +87,11 @@ them on every push and pull request.
   when a pod gets killed, and raise the rate until it cannot be zero.
 - A retry can fail too, so failures and drops on the server are not always equal.
   Compare them with `requireDrops`, which stays exact on a slow machine.
+- Test with a real network delay, not only on localhost. On localhost a clean shutdown
+  looks clean, and over 100 ms it failed most runs. What counts as a close race must
+  never excuse a request that the server got: `TestCloseRace`.
+- Say "not run" only when that is certain. Whoever reads it will deploy again.
+  `TestActionWithoutAReport`.
 - In a cluster, a new Service port refuses connections for a moment after the
   rollout is ready. Wait before the first probe.
 

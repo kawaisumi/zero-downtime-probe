@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -28,20 +30,21 @@ type client struct {
 	keepalive []*http.Transport
 	fresh     *http.Transport
 	next      atomic.Uint64
+	rtt       roundTrip
 }
 
 func newClient(cfg Config) *client {
-	c := &client{cfg: cfg, fresh: newTransport(cfg, true)}
+	c := &client{cfg: cfg}
+	c.fresh = newTransport(cfg, true, &c.rtt)
 	// One transport per long-lived connection. A single transport would reuse
 	// one connection for everything, and so would watch only one pod.
 	for range cfg.Connections {
-		c.keepalive = append(c.keepalive, newTransport(cfg, false))
+		c.keepalive = append(c.keepalive, newTransport(cfg, false, &c.rtt))
 	}
 	return c
 }
 
-func newTransport(cfg Config, fresh bool) *http.Transport {
-	dialer := &net.Dialer{}
+func newTransport(cfg Config, fresh bool, rtt *roundTrip) *http.Transport {
 	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.Insecure} //nolint:gosec // opt-in flag
 	// HTTP/1.1 only. HTTP/2 may lawfully replay requests after GOAWAY, which
 	// would need different rules from the ones in trace.retriedAfterDisconnect.
@@ -51,7 +54,7 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 		// Proxy stays nil on purpose: a proxy would hide connection failures.
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx = dialContext(ctx)
-			conn, err := dialer.DialContext(ctx, network, addr)
+			conn, err := rtt.dial(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
@@ -61,7 +64,7 @@ func newTransport(cfg Config, fresh bool) *http.Transport {
 		// close_notify alert of a discarded connection would look like a request.
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx = dialContext(ctx)
-			raw, err := dialer.DialContext(ctx, network, addr)
+			raw, err := rtt.dial(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
@@ -163,8 +166,13 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 		resp.Body.Close()
 	}
 
+	res.Reused = tr.reusedConn()
 	// This check comes first, because after a hidden retry err is usually nil.
 	if tr.retriedAfterDisconnect() {
+		if err == nil && c.cfg.Expect.Match(res.Status) && tr.closedBefore(c.rtt.get()) {
+			res.CloseRace = true
+			return res
+		}
 		res.Class, res.Detail = ConnReset, "reused connection dropped, then retried by net/http"
 		res.Hidden = err == nil && c.cfg.Expect.Match(res.Status)
 		return res
@@ -173,6 +181,7 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 		res.Class, res.Detail = classifyError(err, tr.connected(), tr.inTLS())
 		return res
 	}
+	tr.sample(&c.rtt)
 	if !c.cfg.Expect.Match(res.Status) {
 		res.Detail = fmt.Sprintf("HTTP %d", res.Status)
 		if res.Status >= 500 {
@@ -184,13 +193,86 @@ func (c *client) do(ctx context.Context, mode Mode) Result {
 	return res
 }
 
-// trackedConn counts the bytes that net/http managed to send.
+// roundTrip learns how long a packet to the server and back takes at least.
+//
+// It decides whether a server can have seen a request before it closed the
+// connection, so it must never be too high. Opening a connection and getting an
+// answer both take at least one round trip, and the shortest of all counts.
+type roundTrip struct {
+	mu    sync.Mutex
+	min   time.Duration
+	dials int
+	delay func() // for tests: the delay that a network adds to each new connection
+}
+
+// minDials keeps one slow start from looking like a slow network.
+const minDials = 3
+
+func (r *roundTrip) add(d time.Duration, dial bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.min == 0 || d < r.min {
+		r.min = d
+	}
+	if dial {
+		r.dials++
+	}
+}
+
+// get returns 0 while too little is known.
+func (r *roundTrip) get() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dials < minDials {
+		return 0
+	}
+	return r.min
+}
+
+func (r *roundTrip) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	// Control runs after the name lookup, right before each connect.
+	var start atomic.Int64
+	dialer := net.Dialer{Control: func(string, string, syscall.RawConn) error {
+		start.Store(int64(time.Since(epoch)))
+		if r.delay != nil {
+			r.delay()
+		}
+		return nil
+	}}
+	conn, err := dialer.DialContext(ctx, network, addr)
+	if err == nil {
+		r.add(time.Since(epoch)-time.Duration(start.Load()), true)
+	}
+	return conn, err
+}
+
+// epoch makes monotonic times fit into atomic integers.
+var epoch = time.Now()
+
+// trackedConn counts the bytes that net/http managed to send, and notes when
+// things happened. Times are since epoch, and 0 means never.
 type trackedConn struct {
 	net.Conn
 	written atomic.Int64
+	sentAt  atomic.Int64 // first write of the current request
+	readAt  atomic.Int64 // first read after that
+	endedAt atomic.Int64 // when the other side was seen to have closed it
+}
+
+func (c *trackedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	now := int64(time.Since(epoch))
+	if n > 0 && c.sentAt.Load() > 0 {
+		c.readAt.CompareAndSwap(0, now)
+	}
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		c.endedAt.CompareAndSwap(0, now)
+	}
+	return n, err
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
+	c.sentAt.CompareAndSwap(0, int64(time.Since(epoch)))
 	n, err := c.Conn.Write(b)
 	c.written.Add(int64(n))
 	return n, err
@@ -201,6 +283,7 @@ type trace struct {
 	mu       sync.Mutex
 	attempts []attempt
 	tls      bool
+	reused   bool
 	cancel   context.CancelFunc // ends the request
 }
 
@@ -216,6 +299,7 @@ func (t *trace) hooks() *httptrace.ClientTrace {
 			conn := info.Conn.(*trackedConn) // both dial functions return this type
 			t.mu.Lock()
 			defer t.mu.Unlock()
+			t.reused = t.reused || info.Reused
 			if n := len(t.attempts); n > 0 {
 				t.attempts[n-1].end = t.attempts[n-1].conn.written.Load()
 			}
@@ -225,6 +309,8 @@ func (t *trace) hooks() *httptrace.ClientTrace {
 				t.cancel()
 				conn.Close()
 			}
+			conn.sentAt.Store(0)
+			conn.readAt.Store(0)
 			t.attempts = append(t.attempts, attempt{conn: conn, start: conn.written.Load()})
 		},
 		TLSHandshakeStart: func() { t.setTLS(true) },
@@ -240,6 +326,12 @@ func (t *trace) setTLS(v bool) {
 	t.mu.Lock()
 	t.tls = v
 	t.mu.Unlock()
+}
+
+func (t *trace) reusedConn() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.reused
 }
 
 func (t *trace) connected() bool {
@@ -281,6 +373,47 @@ func (t *trace) retriedAfterDisconnect() bool {
 	return t.sent() > 0
 }
 
+// minRoundTrip is the shortest round trip for which closedBefore can tell. Below
+// it, the delays of this machine are as long as those of the network.
+const minRoundTrip = 5 * time.Millisecond
+
+// closedBefore reports whether the server had closed the connection before the
+// request can have reached it. Its answer to the request takes a round trip. When
+// the end of the connection arrives sooner, it was already on its way, and the
+// server never saw the request. Even a clean shutdown closes idle connections, so
+// this says nothing about lost work.
+func (t *trace) closedBefore(roundTrip time.Duration) bool {
+	if roundTrip < minRoundTrip {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, a := range t.attempts {
+		if a.end <= a.start {
+			continue // not sent, or the last attempt
+		}
+		sent, ended := a.conn.sentAt.Load(), a.conn.endedAt.Load()
+		// The margin is for networks that get a little faster during the run.
+		if sent == 0 || ended == 0 || a.conn.readAt.Load() > 0 || time.Duration(ended-sent) > roundTrip*9/10 {
+			return false
+		}
+	}
+	return true
+}
+
+// sample learns from an answer that came without a retry.
+func (t *trace) sample(r *roundTrip) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.attempts) == 0 {
+		return
+	}
+	last := t.attempts[len(t.attempts)-1].conn
+	if sent, read := last.sentAt.Load(), last.readAt.Load(); sent > 0 && read > sent {
+		r.add(time.Duration(read-sent), false)
+	}
+}
+
 // Result is the outcome of one scheduled request.
 type Result struct {
 	// Offset is when the request was due, counted from the start of the run.
@@ -295,6 +428,11 @@ type Result struct {
 	// Hidden is set when net/http covered up the failure with a second attempt
 	// that succeeded.
 	Hidden bool
+	// CloseRace is set when the first attempt met a connection that the server had
+	// closed before the request can have reached it, and the second one worked.
+	CloseRace bool
+	// Reused is set when the request went out on a connection that was used before.
+	Reused bool
 }
 
 // HasLatency reports whether Latency describes the service. A refused or reset

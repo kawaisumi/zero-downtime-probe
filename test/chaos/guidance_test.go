@@ -182,8 +182,8 @@ func TestWrongSettingsAreRecognised(t *testing.T) {
 		r := zdprobe(t, "--url", c.url, "--duration", "300ms")
 		r.requireExit(t, 1)
 		r.requireHint(t, c.hint, true)
-		if len(r.Hints) != 1 {
-			t.Errorf("want one hint, got %q", r.Hints)
+		if len(r.Hints) != 1 || r.codes() != "down_at_end" {
+			t.Errorf("want one hint, got %q with codes %q", r.Hints, r.codes())
 		}
 	}
 	// One success is enough to show that the settings are right.

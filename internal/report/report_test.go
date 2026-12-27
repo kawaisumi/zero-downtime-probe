@@ -316,3 +316,85 @@ func TestInterruptedDeployMayBeHalfDone(t *testing.T) {
 		t.Errorf("command was finished: %s", got)
 	}
 }
+
+func codesFor(s metrics.Summary, d Data) (codes []string) {
+	d.Outcome.Summary = s
+	for _, a := range d.advice() {
+		if a.code != "" {
+			codes = append(codes, a.code)
+		}
+	}
+	return codes
+}
+
+func TestCloseRacesAreReported(t *testing.T) {
+	r := each(0, 9, probe.OK)
+	r[3].CloseRace, r[3].Reused = true, true
+	s := run(r...)
+	if s.Errors != 0 || s.CloseRaces != 1 || s.Reused != 1 {
+		t.Errorf("errors %d, close races %d, reused %d", s.Errors, s.CloseRaces, s.Reused)
+	}
+	d := Data{Verdict: Pass}
+	if got := codesFor(s, d); !slices.Equal(got, []string{warnCloseRaces}) {
+		t.Errorf("codes: %q", got)
+	}
+	if got := codesFor(run(each(0, 9, probe.OK)...), d); len(got) != 0 {
+		t.Errorf("without races: %q", got)
+	}
+}
+
+func TestBlindSpotHasACode(t *testing.T) {
+	d := Data{Verdict: Pass}
+	s := run(slices.Concat(each(0, 9, probe.OK), each(1, 9, probe.Dropped), each(2, 9, probe.OK))...)
+	if got := codesFor(s, d); !slices.Equal(got, []string{warnBlindSpot}) {
+		t.Errorf("codes: %q", got)
+	}
+}
+
+// The failures from before a repair have no cause to look for in the deploy.
+func TestRepairIsNotAskedForACause(t *testing.T) {
+	cmd := &runner.Command{Name: "sh", Started: true, StartAt: 0, EndAt: 2 * time.Second, Watched: 9}
+	d := Data{Verdict: Fail, Outcome: runner.Outcome{Command: cmd}}
+	before := each(0, 9, probe.TCPDialErr)
+	good := slices.Concat(each(1, 9, probe.OK), each(2, 9, probe.OK), each(3, 9, probe.OK), each(4, 9, probe.OK))
+	if got := hintsFor(run(slices.Concat(before, good)...), d); !strings.Contains(got, "older than the deploy") || strings.Contains(got, "TCP_DIAL_ERR") {
+		t.Errorf("only before the repair: %s", got)
+	}
+	later := slices.Concat(before, good, each(5, 9, probe.TCPDialErr), each(6, 9, probe.OK))
+	if got := hintsFor(run(later...), d); !strings.Contains(got, "TCP_DIAL_ERR") {
+		t.Errorf("later too: %s", got)
+	}
+}
+
+func TestReusedConnectionsAreNotClaimed(t *testing.T) {
+	d := Data{Verdict: Pass}
+	d.Config.Connections = 5
+	r := each(0, 9, probe.OK)
+	for i := range r {
+		r[i].Mode = probe.Keepalive
+	}
+	name := func() string {
+		d.Outcome.Summary = run(r...)
+		return d.modeName(d.Outcome.Summary.Modes[0])
+	}
+	if got := name(); !strings.Contains(got, "allowed none") {
+		t.Errorf("none reused: %s", got)
+	}
+	r[8].Reused = true
+	if got := name(); got != "Reused connections" {
+		t.Errorf("one reused: %s", got)
+	}
+	r = r[:5] // each connection is new once
+	if got := name(); got != "Reused connections" {
+		t.Errorf("too few to tell: %s", got)
+	}
+}
+
+func TestOnlyUsableStatusCodesAreSuggested(t *testing.T) {
+	for code, want := range map[string]bool{"404": true, "042": false, "42": false, "999": false} {
+		got := neverWorkedHint([]metrics.Cause{{Class: probe.AssertionFail, Detail: "HTTP " + code}})
+		if strings.Contains(got, "--expect-status") != want {
+			t.Errorf("%s: %s", code, got)
+		}
+	}
+}

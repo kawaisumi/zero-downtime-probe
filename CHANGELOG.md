@@ -20,6 +20,13 @@
   failed or interrupted command gets a next step.
 - `--max-second-errors` without `--max-error-rate` is an error, since it had no effect.
 - The Action's summary page says when wrong inputs kept `zdprobe` from running.
+- A clean shutdown seen over a slow network no longer fails the run. Requests that met
+  an already closed connection are counted as `close_races`, with a warning.
+- New warnings `blind_spot` and `close_races`. `down_at_end` also when nothing ever worked.
+- A report that the deploy moved or deleted is written again.
+- A signal ends the run also while a stuck reader holds up the final report.
+- Action: a cancelled job stops the deploy and keeps the partial report. It fails when
+  there is no report, and refuses `--report-md` and `--report-json` in `flags`.
 - One line on stderr when probing starts, and one at the first failure.
 - Errors about flags show the right form. `--method post` works.
 - `--duration 30s` no longer sends one request in second 31.

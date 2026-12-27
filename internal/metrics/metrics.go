@@ -24,6 +24,8 @@ type second struct {
 	modes  [2]modeCount // keepalive, fresh
 	causes map[Cause]int
 	hidden int
+	races  int
+	reused int
 }
 
 type modeCount struct {
@@ -52,6 +54,12 @@ func (r *Recorder) Add(res probe.Result) {
 	sec := &r.seconds[res.Offset/time.Second]
 	mode := &sec.modes[modeIndex(res.Mode)]
 	mode.requests++
+	if res.CloseRace {
+		sec.races++
+	}
+	if res.Reused {
+		sec.reused++
+	}
 	if res.HasLatency() {
 		mode.latencies = append(mode.latencies, uint32(min(res.Latency.Microseconds(), math.MaxUint32)))
 	}
@@ -77,11 +85,15 @@ type Summary struct {
 	Requests int
 	Errors   int
 	Hidden   int // errors that net/http covered up with a retry
-	Latency  Latency
-	Causes   []Cause // most frequent first
-	Modes    []ModeStats
-	Seconds  []Second // one per second, with no gaps
-	Windows  []Window
+	// CloseRaces counts requests that met a connection the server had closed before
+	// they can have reached it. They worked on the second attempt and are no errors.
+	CloseRaces int
+	Reused     int // requests on a connection that was used before
+	Latency    Latency
+	Causes     []Cause // most frequent first
+	Modes      []ModeStats
+	Seconds    []Second // one per second, with no gaps
+	Windows    []Window
 }
 
 // OnlyDropped reports whether every failure happened on this machine, so that
@@ -177,6 +189,8 @@ func (r *Recorder) Summarize() Summary {
 		s.Requests += out.Requests
 		s.Errors += out.Errors
 		s.Hidden += sec.hidden
+		s.CloseRaces += sec.races
+		s.Reused += sec.reused
 		if out.Errors == 0 {
 			continue
 		}

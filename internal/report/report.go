@@ -104,13 +104,15 @@ const (
 	warnFewOpen        = "few_open_requests"
 	warnLowRate        = "low_rate"
 	warnSlow           = "slow_requests"
+	warnBlindSpot      = "blind_spot"
+	warnCloseRaces     = "close_races"
 	warnDownAtEnd      = "down_at_end"
 	warnFailingAtEnd   = "failing_at_end"
 	warnUnknownAtEnd   = "unknown_at_end"
 )
 
 // WarningCodes lists every code that a report can have.
-var WarningCodes = []string{warnNothingWatched, warnVeryShort, warnCooldown, warnFewOpen, warnLowRate, warnSlow, warnDownAtEnd, warnFailingAtEnd, warnUnknownAtEnd}
+var WarningCodes = []string{warnNothingWatched, warnVeryShort, warnCooldown, warnFewOpen, warnLowRate, warnSlow, warnBlindSpot, warnCloseRaces, warnDownAtEnd, warnFailingAtEnd, warnUnknownAtEnd}
 
 // advice is one sentence or two for people. With a code, it is also a warning that
 // programs can act on: the result may not mean what it seems to.
@@ -138,7 +140,12 @@ func (d Data) advice() []advice {
 	// Without a deploy, or when nothing ever worked, a deploy is not the reason.
 	neverWorked := s.Requests > 0 && s.Errors == s.Requests && !s.OnlyDropped()
 	if neverWorked {
-		add(neverWorkedHint(s.Causes))
+		// The end is as bad as the rest, and programs must hear about it.
+		code := ""
+		if state == endDown && d.Verdict != WarmupFailed && d.Verdict != Interrupted {
+			code = warnDownAtEnd
+		}
+		out = append(out, advice{code, neverWorkedHint(s.Causes)})
 	}
 	if d.Verdict == WarmupFailed && !s.OnlyDropped() {
 		if !neverWorked {
@@ -158,7 +165,7 @@ func (d Data) advice() []advice {
 		}
 	}
 	if slices.ContainsFunc(s.Causes, func(c metrics.Cause) bool { return c.Class == probe.Dropped }) {
-		add("DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps, raise its limits (ulimit -n), or use a larger runner.")
+		warn(warnBlindSpot, "DROPPED: this machine could not keep up, so the run has a blind spot. Lower --rps, raise its limits (ulimit -n), or use a larger runner.")
 	}
 
 	if d.Verdict != WarmupFailed && d.Verdict != Interrupted && !neverWorked {
@@ -201,6 +208,9 @@ func (d Data) advice() []advice {
 	if s.Latency.Max >= slowNote && d.stallUnseen() {
 		warn(warnSlow, "The slowest request took %s, and no limit covers short stalls. Add --max-second-p99 to fail on them.", gate.Millis(s.Latency.Max))
 	}
+	if s.CloseRaces > 0 {
+		warn(warnCloseRaces, "Close races: %d. A request met a reused connection that the server had already closed when it can have arrived, and worked on a second attempt, so it does not count as failed. Browsers retry too, but a POST request would have failed. To avoid it, answer with \"Connection: close\" for some seconds before a process exits.", s.CloseRaces)
+	}
 	if d.Config.RPS > 0 && d.Config.RPS < 1 {
 		warn(warnLowRate, "At %g requests/s, an interruption shorter than %.0fs can go unnoticed. Raise --rps.", d.Config.RPS, 1/d.Config.RPS)
 	}
@@ -229,7 +239,7 @@ func likelyCause(s metrics.Summary, late bool) string {
 		case late && dropped:
 			return fmt.Sprintf("%s: this began long after the command had finished. An old process may have ignored SIGTERM until it was killed. Make it finish its requests and exit on SIGTERM.", c.class)
 		case c.class == probe.ConnReset && s.Errors <= 2 && c.modes == string(probe.Keepalive):
-			return "CONN_RESET_OR_EOF: the server closed a reused connection just as a request was sent. That happens when a process exits without finishing its requests, but now and then also when the server closes idle connections. If it happens without a deploy too, allow a small --max-error-rate."
+			return "CONN_RESET_OR_EOF: the server closed a reused connection just as a request was sent. That happens when a process exits without finishing its requests, but also when it closes idle connections in a clean shutdown. To tell clients in time, answer with \"Connection: close\" for some seconds before the process exits."
 		case c.class == probe.ConnReset:
 			return "CONN_RESET_OR_EOF: the server closed connections that still had requests on them, as a process does when it exits at once. Finish open requests on SIGTERM. On Kubernetes, also add a preStop sleep, so that traffic moves away first."
 		case c.class == probe.TCPDialErr:
@@ -313,7 +323,11 @@ func neverWorkedHint(causes []metrics.Cause) string {
 	case strings.HasPrefix(code, "3"):
 		fix = "redirects are not followed, so give the final address to --url"
 	}
-	return fmt.Sprintf("Every request got HTTP %s, which looks like a wrong setting and not like downtime: %s. If HTTP %s is the right answer, add --expect-status %s.", code, fix, code, code)
+	text := fmt.Sprintf("Every request got HTTP %s, which looks like a wrong setting and not like downtime: %s.", code, fix)
+	if len(code) != 3 || code[0] == '0' || code > "599" {
+		return text // --expect-status does not take it
+	}
+	return text + fmt.Sprintf(" If HTTP %s is the right answer, add --expect-status %s.", code, code)
 }
 
 // slowNote is a delay that users notice. A stall shorter than --timeout is not a
@@ -457,7 +471,7 @@ func Terminal(w io.Writer, d Data) error {
 		fmt.Fprintf(tw, "  Latency\tP50 %s, P95 %s, P99 %s, max %s\n", gate.Millis(s.Latency.P50), gate.Millis(s.Latency.P95), gate.Millis(s.Latency.P99), gate.Millis(s.Latency.Max))
 	}
 	for _, m := range s.Modes {
-		fmt.Fprintf(tw, "  %s\t%d requests, %d failed\n", modeName(m.Mode), m.Requests, m.Errors)
+		fmt.Fprintf(tw, "  %s\t%d requests, %d failed\n", d.modeName(m), m.Requests, m.Errors)
 	}
 	tw.Flush()
 
@@ -518,7 +532,7 @@ func Markdown(w io.Writer, d Data) error {
 	if len(s.Modes) > 0 {
 		b.WriteString("\n| Connections | Requests | Failed | P99 |\n|---|---|---|---|\n")
 		for _, m := range s.Modes {
-			fmt.Fprintf(&b, "| %s | %d | %d | %s |\n", modeName(m.Mode), m.Requests, m.Errors, gate.Millis(m.P99))
+			fmt.Fprintf(&b, "| %s | %d | %d | %s |\n", d.modeName(m), m.Requests, m.Errors, gate.Millis(m.P99))
 		}
 	}
 	if len(s.Windows) > 0 {
@@ -561,9 +575,14 @@ func passWord(ok bool) string {
 	return "FAIL"
 }
 
-func modeName(m probe.Mode) string {
-	if m == probe.Fresh {
+// modeName does not claim that connections were reused when the server closed each
+// one after its answer. The first request on each connection never reuses one.
+func (d Data) modeName(m metrics.ModeStats) string {
+	if m.Mode == probe.Fresh {
 		return "New connection each time"
+	}
+	if d.Outcome.Summary.Reused == 0 && m.Requests > d.Config.Connections && m.Errors < m.Requests {
+		return "Reused connections (the server allowed none)"
 	}
 	return "Reused connections"
 }
@@ -596,6 +615,7 @@ type jsonReport struct {
 	Errors        int           `json:"errors"`
 	ErrorRate     float64       `json:"error_rate"`
 	HiddenRetries int           `json:"hidden_retries"`
+	CloseRaces    int           `json:"close_races"`
 	LatencyMS     *jsonLatency  `json:"latency_ms"`
 	Limits        []jsonCheck   `json:"limits"`
 	Causes        []jsonCause   `json:"causes"`
@@ -683,7 +703,7 @@ func JSON(w io.Writer, d Data) error {
 		Verdict: d.Verdict, ExitCode: d.ExitCode, Summary: d.headline(),
 		Target:    jsonTarget{d.Config.Method, target(d.Config.URL), d.Config.RPS, d.Config.Mode, d.Config.Connections, ms(d.Config.Timeout)},
 		StartedAt: o.Start.UTC(), DurationS: o.Elapsed.Seconds(),
-		Requests: s.Requests, Errors: s.Errors, ErrorRate: s.ErrorRate(), HiddenRetries: s.Hidden,
+		Requests: s.Requests, Errors: s.Errors, ErrorRate: s.ErrorRate(), HiddenRetries: s.Hidden, CloseRaces: s.CloseRaces,
 		Limits: []jsonCheck{}, Causes: jsonCauses(s.Causes), Windows: []jsonWindow{}, Seconds: []jsonSecond{}, Hints: append([]string{}, d.hints()...),
 	}
 	r.FailingS, r.Warnings = failingSeconds(s), []jsonWarning{}

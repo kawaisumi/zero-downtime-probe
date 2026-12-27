@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -174,6 +176,24 @@ func run(cfg config, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// Someone who waits for a stuck reader must be able to give up.
+	written := make(chan int, 1)
+	go func() { written <- writeReports(cfg, d, human, stderr, md, js) }()
+	select {
+	case exit := <-written:
+		return exit
+	case sig := <-signals:
+		select {
+		case exit := <-written:
+			return exit
+		case <-time.After(time.Second):
+			return runner.ExitCodeFor(sig)
+		}
+	}
+}
+
+// writeReports writes the files first, so that a stuck terminal does not cost them.
+func writeReports(cfg config, d report.Data, human, stderr io.Writer, md, js io.Writer) int {
 	exit := d.ExitCode
 	write := func(name string, w io.Writer, render func(io.Writer, report.Data) error) {
 		if err := render(w, d); err != nil {
@@ -184,15 +204,60 @@ func run(cfg config, stdout, stderr io.Writer) int {
 			}
 		}
 	}
+	writeFile := func(name, path string, w io.Writer, render func(io.Writer, report.Data) error) {
+		if path == "" {
+			return
+		}
+		write(name, w, render)
+		if f, ok := w.(*os.File); ok && isGone(f, path) {
+			again, err := recreate(path)
+			if err != nil {
+				write(name, failing{err}, render)
+				return
+			}
+			defer again.Close()
+			fmt.Fprintf(stderr, "zdprobe: the %s report was moved or deleted during the run, so it was written again\n", name)
+			write(name, again, render)
+		}
+	}
+	writeFile("Markdown", cfg.reportMD, md, report.Markdown)
+	writeFile("JSON", cfg.reportJS, js, report.JSON)
 	write("terminal", human, report.Terminal)
-	if cfg.reportMD != "" {
-		write("Markdown", md, report.Markdown)
-	}
-	if cfg.reportJS != "" {
-		write("JSON", js, report.JSON)
-	}
 	return exit
 }
+
+// isGone reports whether path no longer leads to f. Deploy scripts like to clean
+// their working directory.
+func isGone(f *os.File, path string) bool {
+	was, err := f.Stat()
+	if err != nil || !was.Mode().IsRegular() {
+		return false
+	}
+	now, err := os.Stat(path)
+	return err != nil || !os.SameFile(was, now)
+}
+
+func recreate(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, withoutPath(err)
+	}
+	f, err := os.Create(path)
+	return f, withoutPath(err)
+}
+
+// withoutPath drops the path from an error, see flagError.
+func withoutPath(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	return err
+}
+
+// failing is a writer that cannot write.
+type failing struct{ err error }
+
+func (f failing) Write([]byte) (int, error) { return 0, f.err }
 
 type nopCloser struct{ io.Writer }
 
@@ -206,11 +271,7 @@ func openReport(path string, stdout io.Writer) (io.WriteCloser, error) {
 		return nopCloser{stdout}, nil
 	}
 	f, err := os.Create(path)
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
-		return nil, pathErr.Err // without the path, see flagError
-	}
-	return f, err
+	return f, withoutPath(err)
 }
 
 func sameFile(a, b io.Writer) bool {
@@ -476,12 +537,12 @@ func killAfter(env string) time.Duration {
 
 var standardMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}
 
+var kubernetesTool = regexp.MustCompile(`(^|[^A-Za-z0-9])(kubectl|helm3?|helmfile)([^A-Za-z0-9]|$)`)
+
 // mentionsKubernetes guesses whether the command deploys to Kubernetes. Only a
 // hint depends on it.
 func mentionsKubernetes(command []string) bool {
-	return slices.ContainsFunc(command, func(arg string) bool {
-		return strings.Contains(arg, "kubectl") || strings.Contains(arg, "helm")
-	})
+	return slices.ContainsFunc(command, kubernetesTool.MatchString)
 }
 
 // parsePercent insists on a % sign: a bare 1 could mean 1% or 100%.

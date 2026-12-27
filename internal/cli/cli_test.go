@@ -106,6 +106,12 @@ func TestMentionsKubernetes(t *testing.T) {
 	}{
 		{[]string{"sh", "-c", "kubectl apply -f k8s/"}, true},
 		{[]string{"/usr/bin/helm", "upgrade", "web"}, true},
+		{[]string{"sh", "-c", "cd k8s;helm upgrade web ."}, true},
+		{[]string{"sh", "-c", "my_helm_deploy"}, true},
+		{[]string{"C:\\bin\\kubectl.exe", "apply"}, true},
+		{[]string{"helmfile", "apply"}, true},
+		{[]string{"sh", "-c", ": overwhelm"}, false},
+		{[]string{"./helmet.sh"}, false},
 		{[]string{"./deploy.sh"}, false},
 		{nil, false},
 	} {

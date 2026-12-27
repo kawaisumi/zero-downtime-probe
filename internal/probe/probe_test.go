@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"math/big"
 	mrand "math/rand/v2"
@@ -195,4 +196,88 @@ func selfSigned(t *testing.T) tls.Certificate {
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// A close that was on its way before the request can have arrived is no lost work.
+// Everything else is, and must keep counting.
+func TestCloseRace(t *testing.T) {
+	const trip = 200 * time.Millisecond
+	for name, c := range map[string]struct {
+		dial, answer, closed time.Duration // delay of a new connection, an answer, the close
+		statusAfter          int           // of the retry
+		race                 bool
+	}{
+		"closed before the request arrived":      {trip, trip, trip / 5, 200, true},
+		"closed because of the request":          {trip, trip, trip * 5 / 4, 200, false},
+		"only new connections are slow":          {trip, trip / 10, trip / 5, 200, false},
+		"only answers are slow":                  {0, trip, trip / 5, 200, false},
+		"closed before it arrived, retry failed": {trip, trip, trip / 5, 503, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			status := atomic.Int64{}
+			status.Store(200)
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						br := bufio.NewReader(conn)
+						for first := true; ; first = false {
+							if _, err := http.ReadRequest(br); err != nil {
+								return
+							}
+							if !first {
+								time.Sleep(c.closed)
+								return
+							}
+							time.Sleep(c.answer)
+							fmt.Fprintf(conn, "HTTP/1.1 %d X\r\nContent-Length: 2\r\n\r\nok", status.Load())
+						}
+					}()
+				}
+			}()
+			cfg := testConfig(t, "http://"+ln.Addr().String())
+			cfg.Connections = 3
+			cl := newClient(cfg)
+			defer cl.close()
+			cl.rtt.delay = func() { time.Sleep(c.dial) }
+			for range cfg.Connections {
+				if res := cl.do(context.Background(), Keepalive); res.Class != OK {
+					t.Fatalf("first request: %+v", res)
+				}
+			}
+			status.Store(int64(c.statusAfter))
+			res := cl.do(context.Background(), Keepalive)
+			if res.CloseRace != c.race || (res.Class == ConnReset) == c.race {
+				t.Errorf("close race %v, class %q", res.CloseRace, res.Class)
+			}
+			if !res.Reused {
+				t.Error("nothing was reused, so this proves nothing")
+			}
+		})
+	}
+}
+
+// A single slow start must not look like a slow network.
+func TestRoundTripNeedsSeveralSamples(t *testing.T) {
+	var r roundTrip
+	r.add(time.Second, true)
+	r.add(80*time.Millisecond, false)
+	r.add(time.Second, true)
+	if got := r.get(); got != 0 {
+		t.Errorf("after two connections: %s", got)
+	}
+	r.add(time.Second, true)
+	if got := r.get(); got != 80*time.Millisecond {
+		t.Errorf("got %s, want the shortest", got)
+	}
 }

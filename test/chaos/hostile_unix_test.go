@@ -338,6 +338,8 @@ func TestActionInputsAreNotRunAsCode(t *testing.T) {
 		"flags as command": {target, "--url=" + target + "\n--warmup=0\n--cooldown=0\n--\ntouch\npwned", 2},
 		"url as a flag":    {"--insecure", "--duration=300ms", 2},
 		"url as a command": {"-- touch pwned", "--duration=300ms", 2},
+		"help":             {target, "-h", 2}, // nothing gets deployed, so not 0
+		"own report":       {target, "--duration=300ms\n--report-json=x", 2},
 		"forged output":    {target + "\nreport-json=/etc/passwd", "--duration=300ms", 2},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -363,6 +365,9 @@ func TestActionInputsAreNotRunAsCode(t *testing.T) {
 			summary, _ := os.ReadFile(filepath.Join(dir, "summary"))
 			if in.exit == 2 && !strings.Contains(string(summary), "NOT RUN") {
 				t.Errorf("the summary does not say that nothing ran: %q", summary)
+			}
+			if in.exit == 0 && !strings.Contains(string(summary), "Zero-downtime check: PASS") {
+				t.Errorf("the summary has no report: %q", summary)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "pwned")); err == nil {
 				t.Error("an input ran as code")

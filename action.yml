@@ -47,4 +47,5 @@ runs:
         ZD_URL: ${{ inputs.url }}
         ZD_COMMAND: ${{ inputs.command }}
         ZD_FLAGS: ${{ inputs.flags }}
-      run: '"$ACTION_PATH/action.sh"'
+      # With exec, a cancelled job signals action.sh and not a shell around it.
+      run: 'exec "$ACTION_PATH/action.sh"'
