@@ -183,10 +183,23 @@ services that you are allowed to test.
 
 To report a vulnerability, use [a private advisory](https://github.com/kawaisumi/zero-downtime-probe/security/advisories/new).
 
-## Development
+## How it is tested
 
-This project is written with the help of AI, and automated tests check every change on
-Linux, macOS, Windows and a Kubernetes cluster, including attacks by hostile servers.
+The prober itself must do no harm and must not be fooled, so [tests](test/chaos) on
+every push check that:
+
+- **It does not overload your service.** Open requests, retries, new connections and
+  traffic stay limited, also when the service is slow or down. At most about 1 MB of
+  each answer is read.
+- **A broken or hostile server cannot take down the machine it runs on.** Endless
+  answers, malformed replies and servers that go silent must not hang it or fill the
+  memory.
+- **The result stays right when connections drop or hang.** Test servers cut
+  connections on purpose, and the report must count every request they dropped.
+
+They run on Linux and macOS, most of them on Windows too, and there are real rollouts on
+[a Kubernetes cluster](test/k8s). This project is written with the help of AI, and these
+tests check every change.
 
 ## License
 
