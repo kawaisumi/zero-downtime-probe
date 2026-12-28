@@ -27,9 +27,8 @@ git config user.name kawaisumi
 git config user.email 83573578+kawaisumi@users.noreply.github.com
 ```
 
-When Claude helped, end the message with
-`Co-Authored-By: Claude <noreply@anthropic.com>`. Leave out links to chats and
-sessions, and the names of people.
+Add no co-author lines: `README.md` says that AI helps with this project. Leave out
+links to chats and sessions, and the names of people.
 
 ## When something breaks more than once
 

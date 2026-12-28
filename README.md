@@ -183,6 +183,11 @@ services that you are allowed to test.
 
 To report a vulnerability, use [a private advisory](https://github.com/kawaisumi/zero-downtime-probe/security/advisories/new).
 
+## Development
+
+This project is written with the help of AI, and automated tests check every change on
+Linux, macOS, Windows and a Kubernetes cluster, including attacks by hostile servers.
+
 ## License
 
 [MIT](LICENSE)
