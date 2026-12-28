@@ -18,6 +18,19 @@ If you touched `internal/probe`, `internal/runner` or `test/k8s`, also run
 `test/k8s/load.sh` and `test/k8s/run.sh` against a kind cluster, or wait for the
 `kubernetes` job in CI.
 
+## Commits
+
+The author is kawaisumi. Run this once in a new clone, and never use another address:
+
+```
+git config user.name kawaisumi
+git config user.email 83573578+kawaisumi@users.noreply.github.com
+```
+
+When Claude helped, end the message with
+`Co-Authored-By: Claude <noreply@anthropic.com>`. Leave out links to chats and
+sessions, and the names of people.
+
 ## When something breaks more than once
 
 Add a rule to the list below and a test that fails without the fix. A rule with
